@@ -1,10 +1,12 @@
 """Preprocesamiento de los descriptores moleculares (apartado 1).
 
 DataCleaner corrige y completa descriptores a partir de las relaciones entre ellos.
+ImputadorEscalado imputa valores ausentes calculando distancias en escala estandarizada
+y devuelve los datos en su escala original.
 crear_pipeline construye el pipeline de preprocesamiento definitivo.
 """
 import numpy as np
-from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.impute import KNNImputer
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
@@ -23,17 +25,15 @@ class DataCleaner(BaseEstimator, TransformerMixin):
       4. Los NaN restantes de LogP, TPSA y MW se estiman con la recta de regresión
          de SlogP_VSA8, PEOE_VSA4 y ExactMW respectivamente.
 
-    Al final se eliminan los descriptores duplicados (COLUMNAS_DUPLICADAS).
+    Por defecto elimina al final los descriptores duplicados (COLUMNAS_DUPLICADAS).
     Requiere un DataFrame de pandas como entrada.
     """
 
-    # (total, parte_a, parte_b): total = parte_a + parte_b
     SUMAS_EXACTAS = [
         ("HeavyAtoms", "AtomC", "HeteroAtoms"),
         ("NOCount", "AtomN", "AtomO"),
         ("Rings", "AromaticRings", "AliphaticRings"),
     ]
-    # (descriptor_origen, descriptor_a_completar): se ajusta destino = m * origen + b
     PARES_LINEALES = [
         ("SlogP_VSA8", "LogP"),
         ("PEOE_VSA4", "TPSA"),
@@ -41,17 +41,16 @@ class DataCleaner(BaseEstimator, TransformerMixin):
     ]
     COLUMNAS_DUPLICADAS = ["HeavyAtomMolWt", "SlogP_VSA8", "PEOE_VSA4"]
 
-    def __init__(self, tol_logp=1.0, tol_tpsa=10.0):
-        # Diferencia máxima admitida entre cada descriptor y su "copia"
+    def __init__(self, tol_logp=1.0, tol_tpsa=10.0, eliminar_duplicadas=True):
         self.tol_logp = tol_logp
         self.tol_tpsa = tol_tpsa
+        self.eliminar_duplicadas = eliminar_duplicadas
 
     def _completar_sumas(self, df):
         for total, a, b in self.SUMAS_EXACTAS:
             df[total] = df[total].fillna(df[a] + df[b])
             for faltante, otro in ((a, b), (b, a)):
                 resto = df[total] - df[otro]
-                # Un conteo no puede ser negativo: si la resta lo es, se deja como NaN
                 df[faltante] = df[faltante].fillna(resto.where(resto >= 0))
         return df
 
@@ -73,13 +72,15 @@ class DataCleaner(BaseEstimator, TransformerMixin):
 
     def fit(self, X, y=None):
         df = self._aplicar_reglas(X)
-        # Recta destino = m * origen + b, ajustada con las filas donde existen ambos valores
         self.rectas_ = {}
         for origen, destino in self.PARES_LINEALES:
             validas = df[[origen, destino]].dropna()
             m, b = np.polyfit(validas[origen], validas[destino], 1)
             self.rectas_[(origen, destino)] = (float(m), float(b))
-        self.feature_names_out_ = [c for c in df.columns if c not in self.COLUMNAS_DUPLICADAS]
+        if self.eliminar_duplicadas:
+            self.feature_names_out_ = [c for c in df.columns if c not in self.COLUMNAS_DUPLICADAS]
+        else:
+            self.feature_names_out_ = list(df.columns)
         return self
 
     def transform(self, X):
@@ -87,34 +88,68 @@ class DataCleaner(BaseEstimator, TransformerMixin):
         for origen, destino in self.PARES_LINEALES:
             m, b = self.rectas_[(origen, destino)]
             df[destino] = df[destino].fillna(m * df[origen] + b)
-        return df.drop(columns=self.COLUMNAS_DUPLICADAS)
+        if self.eliminar_duplicadas:
+            return df.drop(columns=self.COLUMNAS_DUPLICADAS)
+        return df
 
     def get_feature_names_out(self, input_features=None):
         return np.array(self.feature_names_out_)
 
 
-def crear_pipeline(modelo=None, imputador=None, escalador=None, pca=None):
-    """Pipeline de preprocesamiento definitivo, con modelo opcional al final.
+class ImputadorEscalado(BaseEstimator, TransformerMixin):
+    """Imputa nulos en espacio estandarizado y devuelve los valores en escala original."""
 
-    Sin argumentos devuelve la configuración final:
-      DataCleaner -> estandarización -> KNNImputer(5, pesos por distancia) -> estandarización.
-    La primera estandarización pone los descriptores en la misma escala para que las
-    distancias del KNNImputer no dependan de las unidades. La segunda re-estandariza
-    las columnas después de imputar.
-    Los argumentos permiten cambiar una sola pieza para comparar alternativas.
-    Se ajusta solo con los datos de entrenamiento de cada partición.
+    def __init__(self, imputador=None):
+        self.imputador = imputador
+
+    def fit(self, X, y=None):
+        self.scaler_ = StandardScaler()
+        X_scaled = self.scaler_.fit_transform(X)
+        base_imp = (
+            KNNImputer(n_neighbors=5, weights="distance")
+            if self.imputador is None
+            else clone(self.imputador)
+        )
+        self.imputador_ = base_imp.fit(X_scaled)
+        return self
+
+    def transform(self, X):
+        X_scaled = self.scaler_.transform(X)
+        X_imp_scaled = self.imputador_.transform(X_scaled)
+        return self.scaler_.inverse_transform(X_imp_scaled)
+
+    def get_feature_names_out(self, input_features=None):
+        return self.scaler_.get_feature_names_out(input_features)
+
+
+_ESCALADOR_POR_DEFECTO = object()
+
+
+def crear_pipeline(
+    modelo=None,
+    imputador=None,
+    escalador=_ESCALADOR_POR_DEFECTO,
+    pca=None,
+    eliminar_duplicadas=True,
+):
+    """Pipeline de preprocesamiento con modelo opcional al final.
+
+    Flujo por defecto:
+      DataCleaner -> ImputadorEscalado (StandardScaler -> KNNImputer -> inverse_transform)
+      -> StandardScaler.
+    Si escalador=None o escalador="passthrough", se omite el escalado final del modelo,
+    pero la imputación sigue calculando distancias en escala estandarizada.
     """
-    if imputador is None:
-        imputador = KNNImputer(n_neighbors=5, weights="distance")
-    if escalador is None:
-        escalador = StandardScaler()
-
     pasos = [
-        ("limpieza", DataCleaner()),
-        ("escalado_imputacion", StandardScaler()),
-        ("imputacion", imputador),
-        ("escalado_modelo", escalador),
+        ("limpieza", DataCleaner(eliminar_duplicadas=eliminar_duplicadas)),
+        ("imputacion", ImputadorEscalado(imputador=imputador)),
     ]
+
+    if escalador is _ESCALADOR_POR_DEFECTO:
+        pasos.append(("escalado_modelo", StandardScaler()))
+    elif escalador is not None and escalador != "passthrough":
+        pasos.append(("escalado_modelo", escalador))
+
     if pca is not None:
         pasos.append(("pca", pca))
     if modelo is not None:
