@@ -1,10 +1,10 @@
 # 2.2 Model 1: regresión lineal propia con descenso del gradiente
 
-Evaluamos los experimentos sobre los cuatro conjuntos de variables definidos para el proyecto:
-- `completo`: todas las variables tras `DataCleaner(eliminar_duplicadas=False)`.
-- `original`: salida de `DataCleaner()` (sin las columnas duplicadas).
-- `sin_exactas`: subconjunto sin redundancias algebraicas exactas / casi exactas.
-- `vif10`: subconjunto tras reducción iterativa por `VIF <= 10`.
+Evaluamos `LinearRegressionGD` (definida en `linear_gd.py`) sobre cuatro conjuntos de variables:
+- `completo`: las 32 variables tras `DataCleaner(eliminar_duplicadas=False)`.
+- `original`: las 29 variables tras `DataCleaner()` (sin columnas duplicadas).
+- `sin_exactas`: las 25 variables sin redundancias algebraicas exactas / casi exactas.
+- `vif10`: las 15 variables tras reducción iterativa por `VIF <= 10`.
 
 Las listas de `original`, `sin_exactas` y `vif10` se cargan desde `resultados/subconjuntos_variables.json`.
 
@@ -14,18 +14,21 @@ Las listas de `original`, `sin_exactas` y `vif10` se cargan desde `resultados/su
 3. Ajuste de hiperparámetros con `GridSearchCV`.
 4. Evaluación comparativa en validación cruzada (`RepeatedKFold 5×5`).
 5. Comparación de coeficientes, predicciones y residuos.
+6. Evaluación de PCA sobre `original` (80%, 90% y 95%).
 
 
 ```python
 import json
 import numpy as np
 import pandas as pd
+import time
 import matplotlib.pyplot as plt
 import seaborn as sns
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 
-from preprocessing import DataCleaner, crear_pipeline
+from preprocessing import crear_pipeline
+from evaluation import RANDOM_STATE
 
 sns.set_theme(style="whitegrid")
 pd.options.display.float_format = "{:.4f}".format
@@ -39,24 +42,14 @@ ids = train_df["molecule_id"].copy()
 with open("resultados/subconjuntos_variables.json", encoding="utf-8") as f:
     subconjuntos = json.load(f)
 
-cols_completo = [
-    str(c) for c in DataCleaner(eliminar_duplicadas=False).fit(X).get_feature_names_out()
-]
-cols_original_pipe = [
-    str(c) for c in DataCleaner(eliminar_duplicadas=True).fit(X).get_feature_names_out()
-]
-assert cols_original_pipe == subconjuntos["original"]
-
 CONJUNTOS = {
-    "completo": cols_completo,
+    "completo": features,
     "original": subconjuntos["original"],
     "sin_exactas": subconjuntos["sin_exactas"],
     "vif10": subconjuntos["vif10"],
 }
 
 def construir_pipeline(nombre, modelo=None, estandarizar=True):
-    if nombre not in CONJUNTOS:
-        raise ValueError(f"Conjunto desconocido: {nombre}")
     elim_dup = nombre != "completo"
     if estandarizar:
         prep = crear_pipeline(eliminar_duplicadas=elim_dup)
@@ -106,7 +99,7 @@ def calcular_estabilidad(X_mat):
     X_d = np.column_stack([np.ones(len(X_mat)), X_mat])
     sv = np.linalg.svd(X_d, compute_uv=False)
     lr_max = len(X_mat) / (sv[0] ** 2)
-    cond = float(sv[0] / sv[-1]) if sv[-1] > 0 else np.inf
+    cond = float(np.linalg.cond(X_d))
     return float(lr_max), cond
 
 N_ITER_EXP = 500
@@ -782,15 +775,12 @@ display(res_esc_df.assign(
 
 ## 2. Efecto del tamaño del lote (`batch_size`)
 
-Evaluamos `LinearRegressionGD` sobre los cuatro conjuntos estandarizados comparando SGD (`batch_size=1`), *mini-batch* (`16`, `32`, `64`) y *full-batch*  con una misma tasa de aprendizaje (`lr=0.01`) durante un número fijo de épocas.
+Evaluamos `LinearRegressionGD` sobre los cuatro conjuntos estandarizados comparando SGD (`batch_size=1`), *mini-batch* (`16`, `32`, `64`) y *full-batch* (`batch_size=None`, 390 muestras) con una misma tasa de aprendizaje (`lr=0.01`) durante un número fijo de épocas.
 
 Como el número de actualizaciones de pesos por época varía drásticamente entre `batch_size=1` y *full-batch*, añadimos `batch_size=1` con una tasa menor (`lr=0.001`) para contrastar el efecto del tamaño de paso en las oscilaciones del entrenamiento. En la tabla se reportan también las actualizaciones totales y la desviación estándar del MSE en las últimas 20 épocas (`std_ultimas_20`).
 
 
 ```python
-import time
-
-from evaluation import RANDOM_STATE
 
 N_ITER_BATCH = 200
 VENTANA_FIN = 50
@@ -852,7 +842,7 @@ for i, nombre in enumerate(CONJUNTOS):
             "conjunto": nombre,
             "n_vars": n_vars,
             "batch_size": "full-batch" if bs is None else bs,
-            "lr": float(lr),
+            "lr": lr,
             "pasos_por_epoca": pasos_ep,
             "actualizaciones_totales": pasos_ep * modelo.n_iter_,
             "diverge": diverge,
@@ -935,7 +925,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>1.2027</td>
       <td>0.5276</td>
-      <td>1.2280</td>
+      <td>1.1630</td>
     </tr>
     <tr>
       <th>1</th>
@@ -948,7 +938,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9541</td>
       <td>0.0201</td>
-      <td>1.1330</td>
+      <td>1.2850</td>
     </tr>
     <tr>
       <th>2</th>
@@ -961,7 +951,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9459</td>
       <td>0.0237</td>
-      <td>0.0800</td>
+      <td>0.0950</td>
     </tr>
     <tr>
       <th>3</th>
@@ -974,7 +964,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9454</td>
       <td>0.0174</td>
-      <td>0.0470</td>
+      <td>0.0410</td>
     </tr>
     <tr>
       <th>4</th>
@@ -987,7 +977,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9545</td>
       <td>0.0159</td>
-      <td>0.0310</td>
+      <td>0.0360</td>
     </tr>
     <tr>
       <th>5</th>
@@ -1000,7 +990,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>1.0135</td>
       <td>0.0055</td>
-      <td>0.0040</td>
+      <td>0.0050</td>
     </tr>
     <tr>
       <th>6</th>
@@ -1013,7 +1003,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>1.1908</td>
       <td>0.4625</td>
-      <td>1.1980</td>
+      <td>1.2590</td>
     </tr>
     <tr>
       <th>7</th>
@@ -1026,7 +1016,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9547</td>
       <td>0.0174</td>
-      <td>1.3080</td>
+      <td>1.2160</td>
     </tr>
     <tr>
       <th>8</th>
@@ -1039,7 +1029,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9461</td>
       <td>0.0186</td>
-      <td>0.1490</td>
+      <td>0.2180</td>
     </tr>
     <tr>
       <th>9</th>
@@ -1052,7 +1042,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9448</td>
       <td>0.0129</td>
-      <td>0.0600</td>
+      <td>0.1540</td>
     </tr>
     <tr>
       <th>10</th>
@@ -1065,7 +1055,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9544</td>
       <td>0.0119</td>
-      <td>0.0250</td>
+      <td>0.0820</td>
     </tr>
     <tr>
       <th>11</th>
@@ -1078,7 +1068,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>1.0149</td>
       <td>0.0055</td>
-      <td>0.0080</td>
+      <td>0.0150</td>
     </tr>
     <tr>
       <th>12</th>
@@ -1091,7 +1081,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>1.1392</td>
       <td>0.2340</td>
-      <td>1.4260</td>
+      <td>2.9050</td>
     </tr>
     <tr>
       <th>13</th>
@@ -1104,7 +1094,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9452</td>
       <td>0.0104</td>
-      <td>1.2110</td>
+      <td>2.8600</td>
     </tr>
     <tr>
       <th>14</th>
@@ -1117,7 +1107,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9402</td>
       <td>0.0105</td>
-      <td>0.1500</td>
+      <td>0.2210</td>
     </tr>
     <tr>
       <th>15</th>
@@ -1130,7 +1120,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9442</td>
       <td>0.0073</td>
-      <td>0.0620</td>
+      <td>0.1280</td>
     </tr>
     <tr>
       <th>16</th>
@@ -1143,7 +1133,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9566</td>
       <td>0.0073</td>
-      <td>0.0310</td>
+      <td>0.0890</td>
     </tr>
     <tr>
       <th>17</th>
@@ -1156,7 +1146,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>1.0182</td>
       <td>0.0055</td>
-      <td>0.0060</td>
+      <td>0.0150</td>
     </tr>
     <tr>
       <th>18</th>
@@ -1169,7 +1159,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>1.1467</td>
       <td>0.0766</td>
-      <td>1.1620</td>
+      <td>2.8040</td>
     </tr>
     <tr>
       <th>19</th>
@@ -1182,7 +1172,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9870</td>
       <td>0.0016</td>
-      <td>1.1670</td>
+      <td>2.6980</td>
     </tr>
     <tr>
       <th>20</th>
@@ -1195,7 +1185,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9850</td>
       <td>0.0014</td>
-      <td>0.1780</td>
+      <td>0.1910</td>
     </tr>
     <tr>
       <th>21</th>
@@ -1208,7 +1198,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9847</td>
       <td>0.0014</td>
-      <td>0.1190</td>
+      <td>0.1110</td>
     </tr>
     <tr>
       <th>22</th>
@@ -1221,7 +1211,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>0.9862</td>
       <td>0.0017</td>
-      <td>0.0730</td>
+      <td>0.0650</td>
     </tr>
     <tr>
       <th>23</th>
@@ -1234,7 +1224,7 @@ display(batch_df.assign(lr=batch_df["lr"].map("{:.3g}".format)))
       <td>False</td>
       <td>1.0168</td>
       <td>0.0054</td>
-      <td>0.0080</td>
+      <td>0.0100</td>
     </tr>
   </tbody>
 </table>
@@ -1249,16 +1239,16 @@ Realizamos dos búsquedas por conjunto para conservar la mejor configuración de
 - **Full-batch (`batch_size=None`):** `lr` en `[0.01, 0.05, 0.1]` y `n_iter` en `[500, 1000, 2000, 4000]`.
 - **Mini-batch:** `batch_size` en `[16, 32, 64]`, `lr` en `[0.001, 0.005, 0.01, 0.02]` y `n_iter` en `[200, 500]`.
 
-Se excluye `batch_size=1` del grid por su elevado coste temporal y oscilación en el gradiente. Las configuraciones que divergen en algún fold se descartan mediante `error_score=np.nan`.
+Se excluye `batch_size=1` del grid por su elevado coste temporal y oscilación en el gradiente. Las configuraciones que divergen en algún fold se descartan mediante `error_score=np.nan` (y en los mapas de calor también se marcan como `div` aquellas con MSE > 1e4).
 
 > **Nota sobre optimismo en la estimación:** como la siguiente sección evalúa las configuraciones seleccionadas sobre esta misma `RepeatedKFold 5×5`, el error de validación resultante puede ser ligeramente optimista. La validación cruzada anidada (*nested CV*) reduce este sesgo separando el bucle interno (elección de hiperparámetros) del bucle externo (evaluación del rendimiento); no se implementa aquí por coste computacional, pero se considera al interpretar las diferencias pequeñas entre modelos.
 
 
 ```python
 import warnings
-from sklearn.exceptions import FitFailedWarning
 from sklearn.model_selection import GridSearchCV
 from evaluation import CV, RANDOM_STATE
+
 UMBRAL_DIV_GRID = 1e4
 
 grid_full = {
@@ -1272,12 +1262,6 @@ grid_mini = {
     "modelo__n_iter": [200, 500],
 }
 
-def extraer_params_modelo(best_params):
-    return {
-        "batch_size": None if best_params["modelo__batch_size"] is None else int(best_params["modelo__batch_size"]),
-        "lr": float(best_params["modelo__lr"]),
-        "n_iter": int(best_params["modelo__n_iter"]),
-    }
 
 def dibujar_heatmap_mse(ax, tabla_mse, titulo, xlabel, ylabel):
     vals = tabla_mse.to_numpy(dtype=float)
@@ -1317,15 +1301,14 @@ def dibujar_heatmap_mse(ax, tabla_mse, titulo, xlabel, ylabel):
     ax.set_xlabel(xlabel)
     ax.set_ylabel(ylabel)
 
+
 mejores_params = {}
 resultados_gs_full = {}
 resultados_gs_mini = {}
 filas_resumen = []
 
 with warnings.catch_warnings():
-    warnings.simplefilter("ignore", category=FitFailedWarning)
-    warnings.simplefilter("ignore", category=UserWarning)
-    warnings.simplefilter("ignore", category=RuntimeWarning)
+    warnings.simplefilter("ignore")
 
     for nombre in CONJUNTOS:
         n_vars = len(CONJUNTOS[nombre])
@@ -1346,7 +1329,7 @@ with warnings.catch_warnings():
                 return_train_score=True,
                 error_score=np.nan,
                 n_jobs=-1,
-                refit=True,
+                refit=False,
             )
             gs.fit(X, y)
 
@@ -1354,7 +1337,11 @@ with warnings.catch_warnings():
             mses_val = -cv_df["mean_test_score"].to_numpy(dtype=float)
             n_fallidas = int(np.sum((~np.isfinite(mses_val)) | (mses_val > UMBRAL_DIV_GRID)))
             idx = gs.best_index_
-            params = extraer_params_modelo(gs.best_params_)
+            params = {
+                "batch_size": gs.best_params_["modelo__batch_size"],
+                "lr": gs.best_params_["modelo__lr"],
+                "n_iter": gs.best_params_["modelo__n_iter"],
+            }
 
             mejores_params[nombre][modalidad] = params
             contenedor[nombre] = cv_df
@@ -1366,9 +1353,9 @@ with warnings.catch_warnings():
                 "batch_size": "full-batch" if params["batch_size"] is None else params["batch_size"],
                 "lr": params["lr"],
                 "n_iter": params["n_iter"],
-                "mse_train_cv": float(-cv_df.loc[idx, "mean_train_score"]),
-                "mse_val_cv": float(-cv_df.loc[idx, "mean_test_score"]),
-                "mse_val_std": float(cv_df.loc[idx, "std_test_score"]),
+                "mse_train_cv": -cv_df.loc[idx, "mean_train_score"],
+                "mse_val_cv": -cv_df.loc[idx, "mean_test_score"],
+                "mse_val_std": cv_df.loc[idx, "std_test_score"],
                 "configs_fallidas": n_fallidas,
                 "total_configs": len(cv_df),
             })
@@ -1592,6 +1579,8 @@ Evaluamos con las métricas completas de `evaluation.py` (MSE, RMSE, MAE y R² e
 - El mejor `LinearRegressionGD` *full-batch* seleccionado en la sección 3.
 - El mejor `LinearRegressionGD` *mini-batch* seleccionado en la sección 3.
 
+Los resultados de `LinearRegressionGD` se evalúan sobre la misma `CV` usada en la sección 3 para elegir hiperparámetros, por lo que pueden ser ligeramente optimistas respecto a `DummyRegressor` y `LinearRegression` (sin hiperparámetros ajustados).
+
 
 ```python
 from sklearn.dummy import DummyRegressor
@@ -1601,7 +1590,7 @@ from evaluation import evaluar_modelo, guardar_resultados, tabla_iteraciones
 
 res_dummy = evaluar_modelo(
     "DummyRegressor (media)",
-    construir_pipeline("original", modelo=DummyRegressor(strategy="mean")),
+    crear_pipeline(modelo=DummyRegressor(strategy="mean")),
     X, y,
 )
 mse_dummy = res_dummy["mse_val"]
@@ -1953,6 +1942,7 @@ for ax, titulo, ylim, en_zoom in [
     ax.set_ylim(*ylim)
     ax.set_title(titulo, fontsize=10.5)
     ax.set_xticklabels(etiquetas_x, rotation=0)
+    ax.set_xlabel("Conjunto de variables")
     ax.set_ylabel("MSE medio (RepeatedKFold 5×5)")
     ax.legend(fontsize=8, loc="upper right")
 
@@ -1984,7 +1974,7 @@ plt.show()
 
 Comparamos los coeficientes ajustados sobre todo `train.csv` y las predicciones fuera de muestra (`cross_val_predict` con `KF_RESIDUOS`) entre `LinearRegressionGD` (*full-batch*) y `LinearRegression` de scikit-learn en los cuatro conjuntos.
 
-Dado que los hiperparámetros óptimos de la sección 3 actúan como parada temprana (*early stopping*), incluimos además una verificación de convergencia sobre `vif10` (`lr=0.05`, `n_iter=3000`) para comprobar que `LinearRegressionGD` converge al mismo mínimo exacto de OLS cuando se deja entrenar hasta el final. Por último, analizamos los residuos con `graficar_residuos`.
+Como las combinaciones óptimas de la sección 3 fijan un número finito de épocas y un `lr` moderado, Por ello incluimos una verificación de convergencia sobre `vif10` (`lr=0.05`, `n_iter=3000`, `batch_size=None`) para comprobar que `LinearRegressionGD` sí converge a la solución exacta de `LinearRegression`. Por último, analizamos con `graficar_residuos` los residuos del mejor modelo `mini-batch` (`GD [vif10]`) junto con `LinearRegression` en `vif10` y `original`.
 
 
 ```python
@@ -1995,12 +1985,7 @@ from evaluation import KF_RESIDUOS, graficar_residuos
 def comparar_gd_lr(nombre, params_gd, etiqueta=None):
     pipe_gd = construir_pipeline(
         nombre,
-        modelo=LinearRegressionGD(
-            lr=params_gd["lr"],
-            n_iter=params_gd["n_iter"],
-            batch_size=params_gd["batch_size"],
-            random_state=RANDOM_STATE,
-        ),
+        modelo=LinearRegressionGD(**params_gd, random_state=RANDOM_STATE),
     )
     pipe_lr = construir_pipeline(nombre, modelo=LinearRegression())
 
@@ -2016,18 +2001,17 @@ def comparar_gd_lr(nombre, params_gd, etiqueta=None):
     fila = {
         "caso": etiqueta or f"{nombre} (mejor full-batch)",
         "n_vars": len(CONJUNTOS[nombre]),
-        "dif_intercepto": float(abs(m_gd.intercept_ - m_lr.intercept_)),
-        "max_dif_coef": float(np.max(np.abs(m_gd.coef_ - m_lr.coef_))),
-        "corr_coef": float(np.corrcoef(m_gd.coef_, m_lr.coef_)[0, 1]),
-        "dif_media_pred": float(dif_pred.mean()),
-        "dif_max_pred": float(dif_pred.max()),
-        "corr_pred": float(np.corrcoef(pred_gd, pred_lr)[0, 1]),
+        "dif_intercepto": abs(m_gd.intercept_ - m_lr.intercept_),
+        "max_dif_coef": np.max(np.abs(m_gd.coef_ - m_lr.coef_)),
+        "corr_coef": np.corrcoef(m_gd.coef_, m_lr.coef_)[0, 1],
+        "dif_media_pred": dif_pred.mean(),
+        "dif_max_pred": dif_pred.max(),
+        "corr_pred": np.corrcoef(pred_gd, pred_lr)[0, 1],
     }
     coefs = pd.DataFrame({
         "descriptor": CONJUNTOS[nombre],
         "coef_GD": m_gd.coef_,
         "coef_sklearn": m_lr.coef_,
-        "dif_abs": np.abs(m_gd.coef_ - m_lr.coef_),
     })
     preds = pd.DataFrame({
         "molecule_id": ids,
@@ -2049,13 +2033,13 @@ for nombre in CONJUNTOS:
     preds_por_conj[nombre] = preds
 
 params_conv = {"batch_size": None, "lr": 0.05, "n_iter": 3000}
-fila_conv, coefs_vif_conv, preds_vif_conv = comparar_gd_lr(
+fila_conv, coefs_vif_conv, _ = comparar_gd_lr(
     "vif10", params_conv, etiqueta="vif10 (convergido: lr=0.05, 3000 ep)"
 )
 filas_comp_mod.append(fila_conv)
 
 comp_res_df = pd.DataFrame(filas_comp_mod)
-print("Comparación GD vs. LinearRegression (coeficientes y predicciones OOF):")
+print("Comparación GD vs. LinearRegression (coeficientes y predicciones KFold 5):")
 display(comp_res_df)
 
 print(
@@ -2072,7 +2056,7 @@ print("Mayores discrepancias de predicción en 'vif10' (mejor full-batch vs. OLS
 display(preds_por_conj["vif10"].head(5))
 ```
 
-    Comparación GD vs. LinearRegression (coeficientes y predicciones OOF):
+    Comparación GD vs. LinearRegression (coeficientes y predicciones KFold 5):
     
 
 
@@ -2370,12 +2354,7 @@ etq_win = f"GD [vif10] (bs={p_win['batch_size']}, lr={p_win['lr']:g}, {p_win['n_
 
 pipe_gd_win = construir_pipeline(
     "vif10",
-    modelo=LinearRegressionGD(
-        lr=p_win["lr"],
-        n_iter=p_win["n_iter"],
-        batch_size=p_win["batch_size"],
-        random_state=RANDOM_STATE,
-    ),
+    modelo=LinearRegressionGD(**p_win, random_state=RANDOM_STATE),
 )
 
 graficar_residuos(pipe_gd_win, etq_win, X, y)
@@ -2405,55 +2384,26 @@ graficar_residuos(construir_pipeline("original", modelo=LinearRegression()), "Li
 
 En la sección 1.6 del preprocesamiento se comprobó que, sobre las 29 variables limpias y estandarizadas de `original`, se necesitan **5**, **8** y **10** componentes principales para retener el **80%**, **90%** y **95%** de la varianza explicada, respectivamente.
 
-Aquí evaluamos si esa reducción dimensional no supervisada aporta valor predictivo en los modelos lineales (`LinearRegression` y `LinearRegressionGD` *full-batch*), frente a `original` sin PCA y a la selección manual `vif10`.
+Aquí evaluamos si esa reducción dimensional no supervisada aporta valor predictivo en los modelos lineales (`LinearRegression` y `LinearRegressionGD` *full-batch*), tomando como referencia `DummyRegressor`, `original` sin PCA y la selección manual `vif10` ya evaluados en la sección 4. Para `LinearRegressionGD` se ajustan `lr` y `n_iter` con `GridSearchCV` sobre la misma `CV` (con el mismo posible optimismo leve que en las secciones 3 y 4).
 
 
 ```python
 from sklearn.decomposition import PCA
-from sklearn.dummy import DummyRegressor
-from sklearn.linear_model import LinearRegression
-from sklearn.model_selection import GridSearchCV, cross_validate
+from sklearn.model_selection import cross_validate
 
-from evaluation import CV, evaluar_modelo, guardar_resultados, tabla_iteraciones
-from preprocessing import crear_pipeline
+# Referencias sin PCA ya evaluadas en la sección 4
+res_por_nombre = {r["modelo"]: r for r in filas_comp}
+p_orig = mejores_params["original"]["full-batch"]
+p_vif = mejores_params["vif10"]["full-batch"]
 
-# Referencias sin PCA (solo para comparar en la tabla y el gráfico)
-res_dummy_pca = evaluar_modelo(
-    "DummyRegressor (media)",
-    crear_pipeline(modelo=DummyRegressor(strategy="mean")),
-    X, y,
-)
-res_lr_orig_pca = evaluar_modelo(
-    "LinearRegression [original]",
-    crear_pipeline(modelo=LinearRegression()),
-    X, y,
-)
-res_lr_vif_pca = evaluar_modelo(
-    "LinearRegression [vif10]",
-    construir_pipeline("vif10", modelo=LinearRegression()),
-    X, y,
-)
-
-def evaluar_gd_ref(nombre):
-    p = mejores_params[nombre]["full-batch"]
-    return evaluar_modelo(
-        f"GD [{nombre}] (full-batch, lr={p['lr']:g}, {p['n_iter']} ep)",
-        construir_pipeline(
-            nombre,
-            modelo=LinearRegressionGD(
-                lr=p["lr"], n_iter=p["n_iter"],
-                batch_size=None, random_state=RANDOM_STATE,
-            ),
-        ),
-        X, y,
-    )
-
-res_gd_orig_pca = evaluar_gd_ref("original")
-res_gd_vif_pca = evaluar_gd_ref("vif10")
+res_lr_orig_pca = res_por_nombre["LinearRegression [original]"]
+res_lr_vif_pca = res_por_nombre["LinearRegression [vif10]"]
+res_gd_orig_pca = res_por_nombre[f"GD [original] (full-batch, lr={p_orig['lr']:g}, {p_orig['n_iter']} ep)"]
+res_gd_vif_pca = res_por_nombre[f"GD [vif10] (full-batch, lr={p_vif['lr']:g}, {p_vif['n_iter']} ep)"]
 
 resultados_pca = []
 filas_comp_pca = [
-    res_dummy_pca, res_lr_orig_pca, res_gd_orig_pca,
+    res_dummy, res_lr_orig_pca, res_gd_orig_pca,
     res_lr_vif_pca, res_gd_vif_pca,
 ]
 filas_k = []
@@ -2468,7 +2418,6 @@ mse_pca_plot = {
     },
 }
 
-
 grid_gd_pca = {
     "modelo__lr": [0.005, 0.01, 0.05],
     "modelo__n_iter": [200, 500, 1000, 2000],
@@ -2480,10 +2429,11 @@ for u in (0.80, 0.90, 0.95):
     # 1) PCA + LinearRegression
     pipe_lr_pca = crear_pipeline(pca=PCA(n_components=u), modelo=LinearRegression())
     cv_est = cross_validate(pipe_lr_pca, X, y, cv=CV, return_estimator=True, n_jobs=-1)
-    ks = [int(e.named_steps["pca"].n_components_) for e in cv_est["estimator"]]
+    ks = [e.named_steps["pca"].n_components_ for e in cv_est["estimator"]]
+    k_media = np.mean(ks)
     filas_k.append({
         "varianza_objetivo": f"{pct}%",
-        "k_cv_media": float(np.mean(ks)),
+        "k_cv_media": k_media,
         "k_cv_min_max": f"{min(ks)}–{max(ks)}",
     })
 
@@ -2503,10 +2453,11 @@ for u in (0.80, 0.90, 0.95):
         scoring="neg_mean_squared_error",
         error_score=np.nan,
         n_jobs=-1,
+        refit=False,
     )
     gs_pca.fit(X, y)
-    best_lr = float(gs_pca.best_params_["modelo__lr"])
-    best_it = int(gs_pca.best_params_["modelo__n_iter"])
+    best_lr = gs_pca.best_params_["modelo__lr"]
+    best_it = gs_pca.best_params_["modelo__n_iter"]
 
     pipe_gd_pca = crear_pipeline(
         pca=PCA(n_components=u),
@@ -2521,7 +2472,7 @@ for u in (0.80, 0.90, 0.95):
     resultados_pca.append(res_pca_gd)
     filas_comp_pca.append(res_pca_gd)
 
-    mse_pca_plot[f"PCA {pct}%\n(~{round(np.mean(ks))} comp.)"] = {
+    mse_pca_plot[f"PCA {pct}%\n(~{round(k_media)} comp.)"] = {
         "LinearRegression": res_pca_lr["mse_val"],
         "GD full-batch": res_pca_gd["mse_val"],
     }
@@ -2826,7 +2777,7 @@ display(comp_pca_df)
 
 ```python
 df_pca_plot = pd.DataFrame(mse_pca_plot).T
-mse_d = res_dummy_pca["mse_val"]
+mse_d = mse_dummy
 
 vals_zoom = df_pca_plot.to_numpy().ravel()
 vals_zoom = vals_zoom[vals_zoom <= mse_d + 0.15]

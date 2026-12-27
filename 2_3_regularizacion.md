@@ -1,5 +1,19 @@
 # 2.3 Regularización: Ridge, Lasso y Elastic Net
 
+Evaluamos `Ridge` ($L_2$), `Lasso` ($L_1$) y `ElasticNet` ($L_1 + L_2$) sobre los cuatro conjuntos de variables cargados desde `resultados/subconjuntos_variables.json`:
+- `completo`: las 32 variables tras `DataCleaner(eliminar_duplicadas=False)`.
+- `original`: las 29 variables tras `DataCleaner()` (sin columnas duplicadas).
+- `sin_exactas`: las 25 variables sin redundancias algebraicas exactas / casi exactas.
+- `vif10`: las 15 variables tras reducción iterativa por `VIF <= 10`.
+
+**Estructura del cuaderno:**
+1. Justificación de la estandarización antes de penalizar.
+2. Ajuste de hiperparámetros en los cuatro conjuntos.
+3. Caminos de regularización sobre `original` (29 variables).
+4. Comparativa en validación cruzada y exportación (`2_3_regularizacion.csv`).
+5. Comparación de coeficientes, significado de $w_j = 0$ y análisis de residuos.
+6. (Extra) Regularización sobre PCA (`80%`, `90%` y `95%`).
+
 
 ```python
 import json
@@ -10,7 +24,7 @@ import seaborn as sns
 from sklearn.compose import ColumnTransformer
 from sklearn.pipeline import Pipeline
 
-from preprocessing import DataCleaner, crear_pipeline
+from preprocessing import crear_pipeline
 
 sns.set_theme(style="whitegrid")
 pd.options.display.float_format = "{:.4f}".format
@@ -24,24 +38,14 @@ ids = train_df["molecule_id"].copy()
 with open("resultados/subconjuntos_variables.json", encoding="utf-8") as f:
     subconjuntos = json.load(f)
 
-cols_completo = [
-    str(c) for c in DataCleaner(eliminar_duplicadas=False).fit(X).get_feature_names_out()
-]
-cols_original_pipe = [
-    str(c) for c in DataCleaner(eliminar_duplicadas=True).fit(X).get_feature_names_out()
-]
-assert cols_original_pipe == subconjuntos["original"]
-
 CONJUNTOS = {
-    "completo": cols_completo,
+    "completo": features,
     "original": subconjuntos["original"],
     "sin_exactas": subconjuntos["sin_exactas"],
     "vif10": subconjuntos["vif10"],
 }
 
 def construir_pipeline(nombre, modelo=None, estandarizar=True):
-    if nombre not in CONJUNTOS:
-        raise ValueError(f"Conjunto desconocido: {nombre}")
     elim_dup = nombre != "completo"
     if estandarizar:
         prep = crear_pipeline(eliminar_duplicadas=elim_dup)
@@ -72,19 +76,12 @@ for nombre, lista in CONJUNTOS.items():
 
 Los tres métodos añaden una penalización sobre el tamaño de los coeficientes $w$ (sin penalizar el intercepto $b$):
 
-- **Ridge ($L_2$):** $\min_{w, b}\; \|y - Xw - b\|_2^2 + \alpha \|w\|_2^2$
-- **Lasso ($L_1$):** $\min_{w, b}\; \frac{1}{2m}\|y - Xw - b\|_2^2 + \alpha \|w\|_1$
-- **Elastic Net ($L_1 + L_2$):** $\min_{w, b}\; \frac{1}{2m}\|y - Xw - b\|_2^2 + \alpha \rho \|w\|_1 + \frac{\alpha(1-\rho)}{2}\|w\|_2^2$
-
-*(Nota: `Ridge` usa la suma de residuos al cuadrado sin dividir por $2m$, mientras que `Lasso` y `ElasticNet` sí dividen por $2m$; por eso sus valores de $\alpha$ no estarán en la misma escala numérica).*
-
 **Por qué es obligatorio estandarizar (`StandardScaler` dentro del `Pipeline`):**  
 Si un descriptor se multiplica por una constante $c$, su coeficiente se divide por $c$ para mantener la misma predicción. En escala original, los descriptores con magnitudes grandes (por ejemplo `BertzCT` o `MW`) necesitan coeficientes muy pequeños y apenas reciben penalización; en cambio, los de magnitud pequeña (como `FractionCSP3`) requieren coeficientes grandes y son penalizados de forma desproporcionada —en $L_1$ la penalización efectiva escala como $1/\sigma_j$ y en $L_2$ como $1/\sigma_j^2$—. Estandarizando dentro de cada fold (sin fuga de datos), la penalización actúa por igual sobre la contribución de cada descriptor por desviación estándar.
 
 
 ```python
 import warnings
-from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import ElasticNet, Lasso, Ridge
 
 from evaluation import RANDOM_STATE, evaluar_modelo
@@ -98,24 +95,24 @@ orden_std = np.argsort(stds_orig)
 idx_extremos = np.concatenate([orden_std[:3], orden_std[-3:]])
 
 modelos_s1 = [
-    ("Ridge (alpha=10)", lambda: Ridge(alpha=10.0)),
-    ("Lasso (alpha=0.1)", lambda: Lasso(alpha=0.1, max_iter=20000, random_state=RANDOM_STATE)),
-    ("ElasticNet (alpha=0.1, l1=0.5)", lambda: ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=20000, random_state=RANDOM_STATE)),
+    ("Ridge (alpha=10)", Ridge(alpha=10.0)),
+    ("Lasso (alpha=0.1)", Lasso(alpha=0.1, max_iter=20000, random_state=RANDOM_STATE)),
+    ("ElasticNet (alpha=0.1, l1=0.5)", ElasticNet(alpha=0.1, l1_ratio=0.5, max_iter=20000, random_state=RANDOM_STATE)),
 ]
 
 filas_esc = []
 coefs_esc = {}
 
 with warnings.catch_warnings():
-    warnings.simplefilter("ignore", category=ConvergenceWarning)
-    for nombre_m, factory in modelos_s1:
+    warnings.simplefilter("ignore")
+    for nombre_m, mod in modelos_s1:
         for estandarizar in (True, False):
             etq_esc = "Sí" if estandarizar else "No"
-            pipe = construir_pipeline("original", modelo=factory(), estandarizar=estandarizar)
+            pipe = construir_pipeline("original", modelo=mod, estandarizar=estandarizar)
             res = evaluar_modelo(f"{nombre_m} | esc={etq_esc}", pipe, X, y)
 
             pipe.fit(X, y)
-            w = pipe.named_steps["modelo"].coef_
+            w = pipe.named_steps["modelo"].coef_.copy()
             w_equiv = w if estandarizar else w * stds_orig
             coefs_esc[(nombre_m, estandarizar)] = w_equiv
 
@@ -126,9 +123,9 @@ with warnings.catch_warnings():
                 "mse_val": res["mse_val"],
                 "mse_val_std": res["mse_val_std"],
                 "r2_val": res["r2_val"],
-                "n_ceros": int(np.sum(w == 0.0)),
-                "n_activas": int(np.sum(w != 0.0)),
-                "norma_L2_equiv": float(np.linalg.norm(w_equiv)),
+                "n_ceros": np.sum(w == 0.0),
+                "n_activas": np.sum(w != 0.0),
+                "norma_L2_equiv": np.linalg.norm(w_equiv),
             })
 
 print("Efecto de la estandarización en 'original' (29 vars) con α fija:")
@@ -136,13 +133,12 @@ display(pd.DataFrame(filas_esc))
 
 tabla_extremos = pd.DataFrame({
     "descriptor": [cols_orig[i] for i in idx_extremos],
-    "std_original": [stds_orig[i] for i in idx_extremos],
-    "Lasso_std": [coefs_esc[("Lasso (alpha=0.1)", True)][i] for i in idx_extremos],
-    "Lasso_raw_x_std": [coefs_esc[("Lasso (alpha=0.1)", False)][i] for i in idx_extremos],
-    "Ridge_std": [coefs_esc[("Ridge (alpha=10)", True)][i] for i in idx_extremos],
-    "Ridge_raw_x_std": [coefs_esc[("Ridge (alpha=10)", False)][i] for i in idx_extremos],
+    "std_original": [f"{s:.3g}" for s in stds_orig[idx_extremos]],
+    "Lasso_std": coefs_esc[("Lasso (alpha=0.1)", True)][idx_extremos],
+    "Lasso_raw_x_std": coefs_esc[("Lasso (alpha=0.1)", False)][idx_extremos],
+    "Ridge_std": coefs_esc[("Ridge (alpha=10)", True)][idx_extremos],
+    "Ridge_raw_x_std": coefs_esc[("Ridge (alpha=10)", False)][idx_extremos],
 })
-tabla_extremos["std_original"] = tabla_extremos["std_original"].map("{:.3g}".format)
 print("\nDescriptores con menor y mayor escala (contribución equivalente por 1σ):")
 display(tabla_extremos)
 ```
@@ -351,17 +347,18 @@ display(tabla_extremos)
 
 ## 2. Ajuste de hiperparámetros (`GridSearchCV`) en los cuatro conjuntos
 
-Optimizamos los hiperparámetros de `Ridge`, `Lasso` y `ElasticNet` sobre los cuatro subconjuntos (`completo`, `original`, `sin_exactas` y `vif10`) mediante `GridSearchCV` con `RepeatedKFold 5×5`:
+Optimizamos los hiperparámetros de `Ridge`, `Lasso` y `ElasticNet` sobre los cuatro subconjuntos (`completo`, `original`, `sin_exactas` y `vif10`) mediante `GridSearchCV` con `RepeatedKFold 5×5` (usando `memory` temporal en el `Pipeline` para no recalcular el preprocesamiento en cada combinación):
 
 - **`Ridge`:** `alpha` en `[1e-2, 1e4]` (37 valores en escala logarítmica).
-- **`Lasso`:** `alpha` en `[1e-4, 1]` (29 valores en escala logarítmica, `max_iter=30000`).
-- **`ElasticNet`:** `alpha` en `[1e-4, 3.16]` (25 valores) y `l1_ratio` en `[0.1, 0.3, 0.5, 0.7, 0.9]`.
+- **`Lasso`:** `alpha` en `[1e-4, 1]` (29 valores en escala logarítmica, `max_iter=15000`).
+- **`ElasticNet`:** `alpha` en `[1e-4, 3.16]` (25 valores) y `l1_ratio` en `[0.1, 0.3, 0.5, 0.7, 0.9]` (`max_iter=15000`).
 
-La columna `en_borde` permite detectar si algún óptimo toca los extremos de la rejilla para ampliarla si hace falta.
+La columna `en_borde` permite detectar si algún óptimo toca los extremos de la rejilla. En `ElasticNet`, los cuatro óptimos tocan `l1_ratio = 0.1` porque la penalización $L_2$ pura (`Ridge`, equivalente a `l1_ratio = 0`) obtiene mejor MSE en todos los conjuntos, por lo que no hace falta ampliar la rejilla hacia valores menores.
 
 
 ```python
-from types import SimpleNamespace
+from tempfile import TemporaryDirectory
+from sklearn.model_selection import GridSearchCV
 from evaluation import CV
 
 ALPHAS_RIDGE = np.logspace(-2, 4, 37)    # 0.01 a 10,000
@@ -370,151 +367,80 @@ ALPHAS_ENET = np.logspace(-4, 0.5, 25)   # 0.0001 a ~3.16
 L1_RATIOS = [0.1, 0.3, 0.5, 0.7, 0.9]
 MAX_ITER_COORD = 15000
 
-# 1) Precalcular los 25 folds una sola vez (solo para 'completo' y 'original')
-y_arr = y.to_numpy()
-folds_idx = list(CV.split(X, y))
-n_folds = len(folds_idx)
+configs_modelos = [
+    ("Ridge", Ridge(), {"modelo__alpha": ALPHAS_RIDGE}, ALPHAS_RIDGE),
+    (
+        "Lasso",
+        Lasso(max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE),
+        {"modelo__alpha": ALPHAS_LASSO},
+        ALPHAS_LASSO,
+    ),
+    (
+        "ElasticNet",
+        ElasticNet(max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE),
+        {"modelo__alpha": ALPHAS_ENET, "modelo__l1_ratio": L1_RATIOS},
+        ALPHAS_ENET,
+    ),
+]
 
-prep_cache = {}
-for base in ("completo", "original"):
-    prep_cache[base] = []
-    for tr, va in folds_idx:
-        prep = construir_pipeline(base)
-        prep_cache[base].append((
-            prep.fit_transform(X.iloc[tr]),
-            y_arr[tr],
-            prep.transform(X.iloc[va]),
-            y_arr[va],
-        ))
-
-def obtener_splits(nombre_conj):
-    if nombre_conj in ("completo", "original"):
-        return prep_cache[nombre_conj]
-    idxs = [CONJUNTOS["original"].index(c) for c in CONJUNTOS[nombre_conj]]
-    return [(X_tr[:, idxs], y_tr, X_va[:, idxs], y_va) for X_tr, y_tr, X_va, y_va in prep_cache["original"]]
-
-def evaluar_grid_rapido(nombre_mod, splits):
-    if nombre_mod == "Ridge":
-        param_a = ALPHAS_RIDGE
-        param_l1 = None
-        tr_mse = np.empty((len(param_a), n_folds))
-        va_mse = np.empty((len(param_a), n_folds))
-        for f_i, (X_tr, y_tr, X_va, y_va) in enumerate(splits):
-            for a_i, a in enumerate(param_a):
-                m = Ridge(alpha=float(a)).fit(X_tr, y_tr)
-                tr_mse[a_i, f_i] = np.mean((y_tr - m.predict(X_tr)) ** 2)
-                va_mse[a_i, f_i] = np.mean((y_va - m.predict(X_va)) ** 2)
-
-    elif nombre_mod == "Lasso":
-        param_a = ALPHAS_LASSO
-        param_l1 = None
-        tr_mse = np.empty((len(param_a), n_folds))
-        va_mse = np.empty((len(param_a), n_folds))
-        for f_i, (X_tr, y_tr, X_va, y_va) in enumerate(splits):
-            m = Lasso(alpha=float(param_a[-1]), max_iter=MAX_ITER_COORD,
-                      warm_start=True, random_state=RANDOM_STATE)
-            for a_i in range(len(param_a) - 1, -1, -1):
-                m.set_params(alpha=float(param_a[a_i]))
-                m.fit(X_tr, y_tr)
-                tr_mse[a_i, f_i] = np.mean((y_tr - m.predict(X_tr)) ** 2)
-                va_mse[a_i, f_i] = np.mean((y_va - m.predict(X_va)) ** 2)
-
-    else:  # ElasticNet
-        param_l1 = np.repeat(L1_RATIOS, len(ALPHAS_ENET))
-        param_a = np.tile(ALPHAS_ENET, len(L1_RATIOS))
-        n_a = len(ALPHAS_ENET)
-        tr_mse = np.empty((len(param_a), n_folds))
-        va_mse = np.empty((len(param_a), n_folds))
-        for f_i, (X_tr, y_tr, X_va, y_va) in enumerate(splits):
-            for l_i, l1 in enumerate(L1_RATIOS):
-                m = ElasticNet(alpha=float(ALPHAS_ENET[-1]), l1_ratio=float(l1),
-                               max_iter=MAX_ITER_COORD, warm_start=True, random_state=RANDOM_STATE)
-                for a_i in range(n_a - 1, -1, -1):
-                    idx = l_i * n_a + a_i
-                    m.set_params(alpha=float(ALPHAS_ENET[a_i]))
-                    m.fit(X_tr, y_tr)
-                    tr_mse[idx, f_i] = np.mean((y_tr - m.predict(X_tr)) ** 2)
-                    va_mse[idx, f_i] = np.mean((y_va - m.predict(X_va)) ** 2)
-
-    cv_res = {
-        "param_modelo__alpha": param_a,
-        "mean_train_score": -tr_mse.mean(axis=1),
-        "mean_test_score": -va_mse.mean(axis=1),
-        "std_test_score": va_mse.std(axis=1),
-    }
-    if param_l1 is not None:
-        cv_res["param_modelo__l1_ratio"] = param_l1
-    best_idx = int(np.argmax(cv_res["mean_test_score"]))
-    return SimpleNamespace(
-        cv_results_=cv_res,
-        best_index_=best_idx,
-        best_score_=float(cv_res["mean_test_score"][best_idx]),
-    )
-
-# 2) Ejecutar la búsqueda sobre los cuatro conjuntos
 mejores_reg = {nombre: {} for nombre in CONJUNTOS}
 resultados_gs_reg = {nombre: {} for nombre in CONJUNTOS}
 filas_gs = []
 
 with warnings.catch_warnings():
-    warnings.simplefilter("ignore", category=ConvergenceWarning)
-    for nombre_conj in CONJUNTOS:
-        splits = obtener_splits(nombre_conj)
-        for nombre_mod, alphas_grid in [
-            ("Ridge", ALPHAS_RIDGE),
-            ("Lasso", ALPHAS_LASSO),
-            ("ElasticNet", ALPHAS_ENET),
-        ]:
-            gs = evaluar_grid_rapido(nombre_mod, splits)
-            resultados_gs_reg[nombre_conj][nombre_mod] = gs
+    warnings.simplefilter("ignore")
+    with TemporaryDirectory() as cache_dir:
+        for nombre_conj in CONJUNTOS:
+            for nombre_mod, modelo_base, param_grid, alphas_grid in configs_modelos:
+                pipe = Pipeline(
+                    construir_pipeline(nombre_conj, modelo=modelo_base).steps,
+                    memory=cache_dir,
+                )
+                gs = GridSearchCV(
+                    pipe,
+                    param_grid=param_grid,
+                    cv=CV,
+                    scoring="neg_mean_squared_error",
+                    return_train_score=True,
+                    n_jobs=-1,
+                    refit=True,
+                )
+                gs.fit(X, y)
+                resultados_gs_reg[nombre_conj][nombre_mod] = gs
 
-            idx_b = gs.best_index_
-            best_alpha = float(gs.cv_results_["param_modelo__alpha"][idx_b])
-            best_l1 = (
-                float(gs.cv_results_["param_modelo__l1_ratio"][idx_b])
-                if nombre_mod == "ElasticNet" else np.nan
-            )
+                idx_b = gs.best_index_
+                best_alpha = gs.best_params_["modelo__alpha"]
+                best_l1 = gs.best_params_.get("modelo__l1_ratio", np.nan)
 
-            en_borde = bool(
-                np.isclose(best_alpha, alphas_grid[0])
-                or np.isclose(best_alpha, alphas_grid[-1])
-            )
-            if nombre_mod == "ElasticNet":
-                en_borde = en_borde or (best_l1 in (L1_RATIOS[0], L1_RATIOS[-1]))
+                en_borde = (
+                    np.isclose(best_alpha, alphas_grid[0])
+                    or np.isclose(best_alpha, alphas_grid[-1])
+                )
+                if nombre_mod == "ElasticNet":
+                    en_borde = en_borde or (best_l1 in (L1_RATIOS[0], L1_RATIOS[-1]))
 
-            # Ajuste único en todo train para inspeccionar coeficientes y convergencia
-            if nombre_mod == "Ridge":
-                mod_final = Ridge(alpha=best_alpha)
-            elif nombre_mod == "Lasso":
-                mod_final = Lasso(alpha=best_alpha, max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE)
-            else:
-                mod_final = ElasticNet(alpha=best_alpha, l1_ratio=best_l1,
-                                       max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE)
+                est_best = gs.best_estimator_.named_steps["modelo"]
+                n_activas = np.sum(est_best.coef_ != 0.0)
+                n_iter = getattr(est_best, "n_iter_", None)
 
-            pipe_best = construir_pipeline(nombre_conj, modelo=mod_final).fit(X, y)
-            est_best = pipe_best.named_steps["modelo"]
-            n_activas = int(np.sum(est_best.coef_ != 0.0))
-            n_iter_raw = getattr(est_best, "n_iter_", None)
-            n_iter = int(n_iter_raw) if n_iter_raw is not None else np.nan
-
-            mejores_reg[nombre_conj][nombre_mod] = {
-                "alpha": best_alpha,
-                "l1_ratio": None if np.isnan(best_l1) else best_l1,
-            }
-            filas_gs.append({
-                "conjunto": nombre_conj,
-                "n_vars": len(CONJUNTOS[nombre_conj]),
-                "modelo": nombre_mod,
-                "alpha": best_alpha,
-                "l1_ratio": best_l1,
-                "mse_train": float(-gs.cv_results_["mean_train_score"][idx_b]),
-                "mse_val": float(-gs.cv_results_["mean_test_score"][idx_b]),
-                "mse_val_std": float(gs.cv_results_["std_test_score"][idx_b]),
-                "n_activas": n_activas,
-                "n_ceros": len(CONJUNTOS[nombre_conj]) - n_activas,
-                "n_iter_fit": n_iter,
-                "en_borde": en_borde,
-            })
+                mejores_reg[nombre_conj][nombre_mod] = {
+                    "alpha": best_alpha,
+                    "l1_ratio": None if np.isnan(best_l1) else best_l1,
+                }
+                filas_gs.append({
+                    "conjunto": nombre_conj,
+                    "n_vars": len(CONJUNTOS[nombre_conj]),
+                    "modelo": nombre_mod,
+                    "alpha": best_alpha,
+                    "l1_ratio": best_l1,
+                    "mse_train": -gs.cv_results_["mean_train_score"][idx_b],
+                    "mse_val": -gs.cv_results_["mean_test_score"][idx_b],
+                    "mse_val_std": gs.cv_results_["std_test_score"][idx_b],
+                    "n_activas": n_activas,
+                    "n_ceros": len(CONJUNTOS[nombre_conj]) - n_activas,
+                    "n_iter_fit": n_iter,
+                    "en_borde": en_borde,
+                })
 
 gs_reg_df = pd.DataFrame(filas_gs).sort_values("mse_val").reset_index(drop=True)
 print("Mejores hiperparámetros por conjunto y modelo (RepeatedKFold 5×5):")
@@ -736,7 +662,7 @@ else:
       <td>Lasso</td>
       <td>0.0100</td>
       <td>NaN</td>
-      <td>0.9577</td>
+      <td>0.9576</td>
       <td>1.0981</td>
       <td>0.1059</td>
       <td>18</td>
@@ -839,7 +765,7 @@ for ax, nombre_mod in zip(axes, ["Ridge", "Lasso"]):
             label=f"{nombre_conj} ({len(CONJUNTOS[nombre_conj])})",
         )
         b_a = mejores_reg[nombre_conj][nombre_mod]["alpha"]
-        b_m = float(-resultados_gs_reg[nombre_conj][nombre_mod].best_score_)
+        b_m = -resultados_gs_reg[nombre_conj][nombre_mod].best_score_
         ax.scatter([b_a], [b_m], color=colores_conj[nombre_conj], s=35, zorder=5)
     ax.set_xscale("log")
     ax.set_ylim(1.05, 1.32)
@@ -885,16 +811,20 @@ Analizamos en detalle el efecto de la intensidad de regularización ($\alpha$) s
 
 
 ```python
+from sklearn.dummy import DummyRegressor
+
 cols_orig = CONJUNTOS["original"]
 X_orig_std = construir_pipeline("original", estandarizar=True).fit_transform(X)
-y_arr = y.to_numpy()
 
-# MSE de referencia (DummyRegressor) calculado sobre los mismos 25 folds
-mse_dummy_orig = float(np.mean([
-    np.mean((y_va - y_tr.mean()) ** 2) for _, y_tr, _, y_va in prep_cache["original"]
-]))
+# Se guarda res_dummy para reutilizarlo también en las secciones 4 y 6
+res_dummy = evaluar_modelo(
+    "DummyRegressor (media)",
+    crear_pipeline(modelo=DummyRegressor(strategy="mean")),
+    X, y,
+)
+mse_dummy_orig = res_dummy["mse_val"]
 
-l1_opt_orig = float(mejores_reg["original"]["ElasticNet"]["l1_ratio"])
+l1_opt_orig = mejores_reg["original"]["ElasticNet"]["l1_ratio"]
 
 def extraer_curva_cv(nombre_mod):
     cv_res = resultados_gs_reg["original"][nombre_mod].cv_results_
@@ -911,31 +841,30 @@ def extraer_curva_cv(nombre_mod):
 def calcular_caminos_coef(nombre_mod, alphas):
     coefs = np.empty((len(alphas), X_orig_std.shape[1]))
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=ConvergenceWarning)
+        warnings.simplefilter("ignore")
         if nombre_mod == "Ridge":
             for i, a in enumerate(alphas):
-                coefs[i] = Ridge(alpha=float(a)).fit(X_orig_std, y_arr).coef_
+                coefs[i] = Ridge(alpha=a).fit(X_orig_std, y).coef_
         else:
             if nombre_mod == "Lasso":
-                m = Lasso(alpha=float(alphas[-1]), max_iter=MAX_ITER_COORD,
+                m = Lasso(alpha=alphas[-1], max_iter=MAX_ITER_COORD,
                           warm_start=True, random_state=RANDOM_STATE)
             else:
-                m = ElasticNet(alpha=float(alphas[-1]), l1_ratio=l1_opt_orig,
+                m = ElasticNet(alpha=alphas[-1], l1_ratio=l1_opt_orig,
                                max_iter=MAX_ITER_COORD, warm_start=True, random_state=RANDOM_STATE)
             for i in range(len(alphas) - 1, -1, -1):
-                m.set_params(alpha=float(alphas[i]))
-                m.fit(X_orig_std, y_arr)
+                m.set_params(alpha=alphas[i])
+                m.fit(X_orig_std, y)
                 coefs[i] = m.coef_
     return coefs
 
-# Precalcular curvas y trayectorias en 'original'
 datos_camino = {}
 for nombre_mod in ("Ridge", "ElasticNet", "Lasso"):
     alphas_m, tr_m, va_m = extraer_curva_cv(nombre_mod)
     coefs_m = calcular_caminos_coef(nombre_mod, alphas_m)
     n_act_m = np.sum(coefs_m != 0.0, axis=1)
-    a_opt = float(mejores_reg["original"][nombre_mod]["alpha"])
-    idx_opt = int(np.argmin(np.abs(alphas_m - a_opt)))
+    a_opt = mejores_reg["original"][nombre_mod]["alpha"]
+    idx_opt = np.argmin(np.abs(alphas_m - a_opt))
     datos_camino[nombre_mod] = {
         "alphas": alphas_m, "tr": tr_m, "va": va_m,
         "coefs": coefs_m, "n_act": n_act_m,
@@ -954,12 +883,10 @@ for col_i, nombre_mod in enumerate(("Ridge", "ElasticNet", "Lasso")):
     d = datos_camino[nombre_mod]
     ax_e, ax_k = axes[0, col_i], axes[1, col_i]
 
-    # Fila superior: MSE train y val
     ax_e.plot(d["alphas"], d["tr"], color="#2a9d8f", linewidth=1.8, linestyle="--", label="MSE train")
     ax_e.plot(d["alphas"], d["va"], color="#2b5c8f", linewidth=2.0, label="MSE val (CV 5×5)")
     ax_e.axhline(mse_dummy_orig, color="black", linestyle=":", linewidth=1.0, label=f"Dummy ({mse_dummy_orig:.3f})")
-    ax_e.axvline(d["a_opt"], color="#d1495b", linestyle="-.", linewidth=1.1,
-                 label=f"α* = {d['a_opt']:.3g}")
+    ax_e.axvline(d["a_opt"], color="#d1495b", linestyle="-.", linewidth=1.1, label=f"α* = {d['a_opt']:.3g}")
     ax_e.set_xscale("log")
     ax_e.set_ylim(0.88, 1.31)
     ax_e.set_title(titulos_m[nombre_mod], fontsize=11)
@@ -967,24 +894,23 @@ for col_i, nombre_mod in enumerate(("Ridge", "ElasticNet", "Lasso")):
         ax_e.set_ylabel("MSE medio (zoom [0.88, 1.31])")
     ax_e.legend(fontsize=7.8, loc="upper left")
 
-    # Fila inferior: variables activas (w != 0)
     ax_k.step(d["alphas"], d["n_act"], where="post", color="#e07a5f", linewidth=2.0)
     ax_k.axvline(d["a_opt"], color="#d1495b", linestyle="-.", linewidth=1.1)
-    k_opt = int(d["n_act"][d["idx_opt"]])
+    k_opt = d["n_act"][d["idx_opt"]]
     ax_k.scatter([d["a_opt"]], [k_opt], color="#d1495b", s=38, zorder=5)
     ax_k.annotate(
-        f"{k_opt}/29 activas",
+        f"{k_opt}/{len(cols_orig)} activas",
         xy=(d["a_opt"], k_opt), xytext=(8, 6 if k_opt < 24 else -14),
         textcoords="offset points", fontsize=8.2, color="#d1495b",
     )
     ax_k.set_xscale("log")
-    ax_k.set_ylim(-1, 31)
-    ax_k.set_yticks([0, 5, 10, 15, 20, 25, 29])
+    ax_k.set_ylim(-1, len(cols_orig) + 2)
+    ax_k.set_yticks([0, 5, 10, 15, 20, 25, len(cols_orig)])
     ax_k.set_xlabel("α (escala logarítmica)")
     if col_i == 0:
         ax_k.set_ylabel("Variables activas (wⱼ ≠ 0)")
 
-fig.suptitle("Regularización en 'original' (29 vars): compromiso sesgo-varianza y selección de variables", fontsize=12.5)
+fig.suptitle(f"Regularización en 'original' ({len(cols_orig)} vars): compromiso sesgo-varianza y selección de variables", fontsize=12.5)
 plt.tight_layout(rect=[0, 0, 1, 0.96])
 plt.show()
 ```
@@ -997,7 +923,6 @@ plt.show()
 
 
 ```python
-# Figura 2: Trayectorias de coeficientes en 'original' (destacando top 8 en α*)
 fig, axes = plt.subplots(1, 3, figsize=(16.0, 5.2), sharey=False)
 paleta_top = sns.color_palette("tab10", 8)
 
@@ -1017,11 +942,8 @@ for ax, nombre_mod in zip(axes, ("Ridge", "ElasticNet", "Lasso")):
     ax.axhline(0, color="black", linewidth=0.7, zorder=2)
     ax.axvline(d["a_opt"], color="#d1495b", linestyle="-.", linewidth=1.1, zorder=4)
     ax.set_xscale("log")
-    # Zoom vertical para que las trayectorias cerca de α* sean legibles
-    if nombre_mod == "Ridge":
-        ax.set_ylim(-0.6, 0.6)
-    else:
-        ax.set_ylim(-0.5, 0.5)
+    y_lim = 0.6 if nombre_mod == "Ridge" else 0.5
+    ax.set_ylim(-y_lim, y_lim)
     ax.set_xlabel("α (escala logarítmica)")
     if ax is axes[0]:
         ax.set_ylabel("Coeficiente (variables estandarizadas)")
@@ -1033,7 +955,6 @@ fig.suptitle("Trayectorias de coeficientes en 'original' (gris: resto de descrip
 plt.tight_layout(rect=[0, 0, 1, 0.94])
 plt.show()
 
-# Tabla resumen en puntos representativos de α (débil, óptimo, moderada, fuerte, muy fuerte)
 filas_ruta = []
 for nombre_mod in ("Ridge", "ElasticNet", "Lasso"):
     d = datos_camino[nombre_mod]
@@ -1054,16 +975,16 @@ for nombre_mod in ("Ridge", "ElasticNet", "Lasso"):
         filas_ruta.append({
             "modelo": nombre_mod,
             "régimen": etapa,
-            "alpha": float(d["alphas"][idx]),
-            "mse_train": float(d["tr"][idx]),
-            "mse_val": float(d["va"][idx]),
-            "gap_mse": float(d["va"][idx] - d["tr"][idx]),
-            "n_activas": int(d["n_act"][idx]),
-            "n_ceros": int(29 - d["n_act"][idx]),
-            "norma_L2": float(np.linalg.norm(w)),
+            "alpha": d["alphas"][idx],
+            "mse_train": d["tr"][idx],
+            "mse_val": d["va"][idx],
+            "gap_mse": d["va"][idx] - d["tr"][idx],
+            "n_activas": d["n_act"][idx],
+            "n_ceros": len(cols_orig) - d["n_act"][idx],
+            "norma_L2": np.linalg.norm(w),
         })
 
-print("Evolución de métricas y selección de variables en 'original' (29 vars):")
+print(f"Evolución de métricas y selección de variables en 'original' ({len(cols_orig)} vars):")
 display(pd.DataFrame(filas_ruta))
 ```
 
@@ -1173,8 +1094,8 @@ display(pd.DataFrame(filas_ruta))
       <td>Muy débil</td>
       <td>0.0001</td>
       <td>0.8991</td>
-      <td>1.8228</td>
-      <td>0.9237</td>
+      <td>1.8589</td>
+      <td>0.9598</td>
       <td>28</td>
       <td>1</td>
       <td>4.7293</td>
@@ -1233,8 +1154,8 @@ display(pd.DataFrame(filas_ruta))
       <td>Muy débil</td>
       <td>0.0001</td>
       <td>0.8987</td>
-      <td>2.4592</td>
-      <td>1.5605</td>
+      <td>2.6125</td>
+      <td>1.7138</td>
       <td>28</td>
       <td>1</td>
       <td>4.9532</td>
@@ -1246,7 +1167,7 @@ display(pd.DataFrame(filas_ruta))
       <td>0.0139</td>
       <td>0.9735</td>
       <td>1.0964</td>
-      <td>0.1229</td>
+      <td>0.1228</td>
       <td>15</td>
       <td>14</td>
       <td>0.6401</td>
@@ -1300,18 +1221,33 @@ En `resultados/2_3_regularizacion.csv` se exportan únicamente los **12 modelos 
 
 
 ```python
-from sklearn.dummy import DummyRegressor
 from sklearn.linear_model import LinearRegression
 
-from evaluation import evaluar_modelo, guardar_resultados, tabla_iteraciones
+from evaluation import guardar_resultados, tabla_iteraciones
 
-# Referencias: Dummy y LinearRegression sin regularización en los 4 conjuntos
-res_dummy = evaluar_modelo(
-    "DummyRegressor (media)",
-    construir_pipeline("original", modelo=DummyRegressor(strategy="mean")),
-    X, y,
-)
+def crear_modelo_optimo(nombre_conj, nombre_mod):
+    if nombre_mod == "LinearRegression":
+        return LinearRegression()
+    p = mejores_reg[nombre_conj][nombre_mod]
+    if nombre_mod == "Ridge":
+        return Ridge(alpha=p["alpha"])
+    if nombre_mod == "ElasticNet":
+        return ElasticNet(
+            alpha=p["alpha"], l1_ratio=p["l1_ratio"],
+            max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE,
+        )
+    return Lasso(
+        alpha=p["alpha"],
+        max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE,
+    )
 
+def etiqueta_modelo_reg(nombre_conj, nombre_mod):
+    p = mejores_reg[nombre_conj][nombre_mod]
+    if nombre_mod == "ElasticNet":
+        return f"ElasticNet [{nombre_conj}] (alpha={p['alpha']:.3g}, l1={p['l1_ratio']:g})"
+    return f"{nombre_mod} [{nombre_conj}] (alpha={p['alpha']:.3g})"
+
+# Referencias: res_dummy viene de la sección 3; LinearRegression en los 4 conjuntos
 res_lr_refs = []
 lr_mse_por_conj = {}
 modelo_a_conj = {"DummyRegressor (media)": None}
@@ -1331,30 +1267,17 @@ for nombre_conj in CONJUNTOS:
 
 # 12 modelos regularizados (3 métodos x 4 conjuntos)
 resultados_reg = []
+res_reg_map = {}
+
 with warnings.catch_warnings():
-    warnings.simplefilter("ignore", category=ConvergenceWarning)
+    warnings.simplefilter("ignore")
     for nombre_conj in CONJUNTOS:
         for nombre_mod in ("Ridge", "ElasticNet", "Lasso"):
-            p = mejores_reg[nombre_conj][nombre_mod]
-            if nombre_mod == "Ridge":
-                mod = Ridge(alpha=p["alpha"])
-                etq = f"Ridge [{nombre_conj}] (alpha={p['alpha']:.3g})"
-            elif nombre_mod == "ElasticNet":
-                mod = ElasticNet(
-                    alpha=p["alpha"], l1_ratio=p["l1_ratio"],
-                    max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE,
-                )
-                etq = f"ElasticNet [{nombre_conj}] (alpha={p['alpha']:.3g}, l1={p['l1_ratio']:g})"
-            else:
-                mod = Lasso(
-                    alpha=p["alpha"],
-                    max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE,
-                )
-                etq = f"Lasso [{nombre_conj}] (alpha={p['alpha']:.3g})"
-
-            pipe = construir_pipeline(nombre_conj, modelo=mod)
-            res = evaluar_modelo(etq, pipe, X, y)
+            mod = crear_modelo_optimo(nombre_conj, nombre_mod)
+            etq = etiqueta_modelo_reg(nombre_conj, nombre_mod)
+            res = evaluar_modelo(etq, construir_pipeline(nombre_conj, modelo=mod), X, y)
             resultados_reg.append(res)
+            res_reg_map[(nombre_conj, nombre_mod)] = res
             modelo_a_conj[etq] = nombre_conj
             mse_plot_s4[nombre_conj][nombre_mod] = res["mse_val"]
 
@@ -1366,10 +1289,10 @@ comp_reg_df = tabla_iteraciones(
     referencia="DummyRegressor (media)",
 )
 comp_reg_df["gap_mse"] = comp_reg_df["mse_val"] - comp_reg_df["mse_train"]
-comp_reg_df["delta_vs_lr_conjunto"] = [
-    np.nan if modelo_a_conj[m] is None else (mv - lr_mse_por_conj[modelo_a_conj[m]])
-    for m, mv in zip(comp_reg_df["modelo"], comp_reg_df["mse_val"])
-]
+comp_reg_df["delta_vs_lr_conjunto"] = (
+    comp_reg_df["mse_val"]
+    - comp_reg_df["modelo"].map(modelo_a_conj).map(lr_mse_por_conj)
+)
 
 print("Comparativa global (RepeatedKFold 5×5) — regularización vs. LinearRegression:")
 display(comp_reg_df)
@@ -1740,7 +1663,7 @@ mse_d = res_dummy["mse_val"]
 vals_zoom = df_plot_s4.to_numpy().ravel()
 vals_zoom = vals_zoom[vals_zoom <= mse_d + 0.05]
 y_lo = 1.05
-y_hi = max(mse_d, float(vals_zoom.max())) + 0.06
+y_hi = max(mse_d, vals_zoom.max()) + 0.06
 
 fig, axes = plt.subplots(1, 2, figsize=(14.5, 4.8))
 
@@ -1750,7 +1673,7 @@ axes[0].axhline(mse_d, color="black", linestyle="--", linewidth=1.0, label=f"Dum
 axes[0].set_ylim(0, max(df_plot_s4.to_numpy().max(), mse_d) * 1.15)
 axes[0].set_xticklabels(df_plot_s4.index, rotation=0)
 axes[0].set_xlabel("Subconjunto de variables")
-axes[0].set_ylabel("MSE medio (RepeatedKFold 5×5)")
+axes[0].set_ylabel("MSE medio (RepeatedKFold 5X5)")
 axes[0].set_title("MSE de validación — escala completa")
 axes[0].legend(fontsize=8, loc="upper right")
 for cont in axes[0].containers:
@@ -1766,7 +1689,7 @@ axes[1].axhline(mse_d, color="black", linestyle="--", linewidth=1.0, label=f"Dum
 axes[1].set_ylim(y_lo, y_hi)
 axes[1].set_xticklabels(df_plot_s4.index, rotation=0)
 axes[1].set_xlabel("Subconjunto de variables")
-axes[1].set_ylabel("MSE medio (RepeatedKFold 5×5)")
+axes[1].set_ylabel("MSE medio (RepeatedKFold 5X5)")
 axes[1].set_title(f"MSE de validación — zoom [{y_lo:.2f}, {y_hi:.2f}]")
 axes[1].legend(fontsize=8, loc="upper right")
 offset = (y_hi - y_lo) * 0.015
@@ -1791,37 +1714,21 @@ plt.show()
     
 
 
-## 5. Comparación de coeficientes, significado de $w_j = 0$ y análisis de residuos
+## 5. Comparación de coeficientes, significado de $w_j = 0$
 
-Comparamos los coeficientes ajustados sobre `train.csv` entre `LinearRegression`, `Ridge`, `ElasticNet` y `Lasso` en **`original` (29 variables)** y **`vif10` (15 variables)**, y comprobamos la estabilidad de la selección de variables en los 25 *folds* de `RepeatedKFold 5×5`.
+Comparamos los coeficientes ajustados sobre `train.csv` entre `LinearRegression`, `Ridge`, `ElasticNet` y `Lasso` en **`original` (29 variables)** y **`vif10` (15 variables)**, y comprobamos la estabilidad de la selección de variables en los 25 *folds* de `RepeatedKFold 5X5` (manteniendo fijos los hiperparámetros óptimos de la sección 2).
 
 ### ¿Qué implica que el coeficiente de una variable sea exactamente cero ($w_j = 0$)?
 
 - **En la predicción:** la variable $x_j$ queda **excluida del modelo lineal** ($\hat{y}$ no varía al cambiar $x_j$). Esto ocurre en `Lasso` y `ElasticNet` debido a la geometría de la penalización $L_1$, que presenta vértices sobre los ejes y empuja los coeficientes pequeños a cero exacto; en cambio, `Ridge` ($L_2$) solo encoge de forma suave sin anular ningún peso.
-- **No implica necesariamente que el descriptor sea irrelevante:** en presencia de multicolinealidad (como ocurre en `original`), un cero significa que la variable resulta **redundante una vez incluidas las demás** o que su aporte lineal neto no supera el umbral de penalización $\alpha$. De dos descriptores muy correlacionados, `Lasso` tiende a conservar uno y anular el otro —decisión que puede cambiar entre particiones—, mientras que `ElasticNet` favorece retener grupos correlacionados y `Ridge` reparte el peso entre ambos.
+- **No implica necesariamente que el descriptor sea irrelevante:** en presencia de multicolinealidad (como ocurre en `original`), un cero significa que la variable resulta **redundante una vez incluidas las demás** o que su aporte lineal neto no supera el umbral de penalización $\alpha$ —por ejemplo, `AtomN` (`corr_pIC50 = 0.2189`) y `HeteroAtoms` (`0.2168`) quedan anuladas en el `100%` y `92%` de los *folds* por `Lasso`—. De dos descriptores muy correlacionados, `Lasso` tiende a conservar uno y anular el otro (decisión que puede cambiar entre particiones), mientras que `ElasticNet` favorece retener grupos correlacionados y `Ridge` reparte el peso entre ambos. De hecho, en `vif10`, donde ya no hay multicolinealidad fuerte, ni `Lasso` ni `ElasticNet` necesitan anular ninguna variable en su óptimo.
 - **Beneficio y riesgo:** obtener ceros produce modelos más compactos (*dispersos*) e interpretables, pero si $\alpha$ crece demasiado o se eliminan variables complementarias que sí aportaban señal en conjunto, aumenta el sesgo y empeora el error de validación (como vimos al comparar `Lasso` frente a `Ridge`).
 
 
 ```python
-from sklearn.model_selection import cross_val_predict
+from sklearn.model_selection import cross_val_predict, cross_validate
 
 from evaluation import KF_RESIDUOS, graficar_residuos
-
-def crear_modelo_optimo(nombre_conj, nombre_mod):
-    if nombre_mod == "LinearRegression":
-        return LinearRegression()
-    p = mejores_reg[nombre_conj][nombre_mod]
-    if nombre_mod == "Ridge":
-        return Ridge(alpha=p["alpha"])
-    if nombre_mod == "ElasticNet":
-        return ElasticNet(
-            alpha=p["alpha"], l1_ratio=p["l1_ratio"],
-            max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE,
-        )
-    return Lasso(
-        alpha=p["alpha"],
-        max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE,
-    )
 
 NOMBRES_M = ["LinearRegression", "Ridge", "ElasticNet", "Lasso"]
 
@@ -1830,22 +1737,22 @@ def obtener_coefs_conjunto(nombre_conj):
     coefs_dict = {}
     resumen = []
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore", category=ConvergenceWarning)
+        warnings.simplefilter("ignore")
         for m_name in NOMBRES_M:
             pipe = construir_pipeline(nombre_conj, modelo=crear_modelo_optimo(nombre_conj, m_name))
             pipe.fit(X, y)
             est = pipe.named_steps["modelo"]
-            w = est.coef_
+            w = np.where(est.coef_ == 0.0, 0.0, est.coef_)
             coefs_dict[m_name] = w
             resumen.append({
                 "conjunto": nombre_conj,
                 "modelo": m_name,
-                "intercepto": float(est.intercept_),
-                "n_activas": int(np.sum(w != 0.0)),
-                "n_ceros": int(np.sum(w == 0.0)),
-                "norma_L1": float(np.sum(np.abs(w))),
-                "norma_L2": float(np.linalg.norm(w)),
-                "max_abs_coef": float(np.max(np.abs(w))),
+                "intercepto": est.intercept_,
+                "n_activas": np.sum(w != 0.0),
+                "n_ceros": np.sum(w == 0.0),
+                "norma_L1": np.sum(np.abs(w)),
+                "norma_L2": np.linalg.norm(w),
+                "max_abs_coef": np.max(np.abs(w)),
             })
     df_c = pd.DataFrame(coefs_dict, index=cols)
     df_c.index.name = "descriptor"
@@ -1854,32 +1761,22 @@ def obtener_coefs_conjunto(nombre_conj):
 coefs_orig_df, resumen_orig = obtener_coefs_conjunto("original")
 coefs_vif_df, resumen_vif = obtener_coefs_conjunto("vif10")
 
-# Correlación marginal de Pearson con pIC50 en 'original' (tras limpieza, imputación y escalado)
-X_orig_std_s5 = construir_pipeline("original", estandarizar=True).fit_transform(X)
-coefs_orig_df["corr_pIC50"] = [
-    float(np.corrcoef(X_orig_std_s5[:, j], y.to_numpy())[0, 1])
-    for j in range(len(CONJUNTOS["original"]))
-]
+# Correlación marginal de Pearson con pIC50 en 'original' (reutilizando X_orig_std de la sección 3)
+coefs_orig_df["corr_pIC50"] = np.corrcoef(X_orig_std.T, y)[-1, :-1]
 
-# Estabilidad de ceros (w_j = 0) en los 25 folds de CV para 'original'
-ceros_lasso_cv = np.zeros(len(CONJUNTOS["original"]))
-ceros_enet_cv = np.zeros(len(CONJUNTOS["original"]))
 with warnings.catch_warnings():
-    warnings.simplefilter("ignore", category=ConvergenceWarning)
-    for X_tr, y_tr, _, _ in prep_cache["original"]:
-        m_l = crear_modelo_optimo("original", "Lasso").fit(X_tr, y_tr)
-        m_e = crear_modelo_optimo("original", "ElasticNet").fit(X_tr, y_tr)
-        ceros_lasso_cv += (m_l.coef_ == 0.0)
-        ceros_enet_cv += (m_e.coef_ == 0.0)
-
-coefs_orig_df["%_cero_ENet_CV"] = 100.0 * ceros_enet_cv / len(prep_cache["original"])
-coefs_orig_df["%_cero_Lasso_CV"] = 100.0 * ceros_lasso_cv / len(prep_cache["original"])
+    warnings.simplefilter("ignore")
+    for col_pct, mod_name in (("%_cero_ENet_CV", "ElasticNet"), ("%_cero_Lasso_CV", "Lasso")):
+        pipe_cv = construir_pipeline("original", modelo=crear_modelo_optimo("original", mod_name))
+        res_cv = cross_validate(pipe_cv, X, y, cv=CV, return_estimator=True, n_jobs=-1)
+        coefs_cv = np.array([e.named_steps["modelo"].coef_ for e in res_cv["estimator"]])
+        coefs_orig_df[col_pct] = 100.0 * np.mean(coefs_cv == 0.0, axis=0)
 
 print("Resumen de magnitud y dispersión de coeficientes (train completo):")
 display(pd.concat([resumen_orig, resumen_vif], ignore_index=True))
 
 print("\nCoeficientes en 'original' (29 vars, ordenados por |Ridge|) y % de folds con w=0:")
-display(coefs_orig_df.reindex(coefs_orig_df["Ridge"].abs().sort_values(ascending=False).index))
+display(coefs_orig_df.sort_values("Ridge", key=np.abs, ascending=False))
 
 print("\nDescriptores anulados (w=0) por Lasso o ElasticNet en 'original' (train completo):")
 mask_cero = (coefs_orig_df["Lasso"] == 0.0) | (coefs_orig_df["ElasticNet"] == 0.0)
@@ -1889,7 +1786,7 @@ display(
 )
 
 print("\nCoeficientes en 'vif10' (15 vars, ordenados por |LinearRegression|):")
-display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(ascending=False).index))
+display(coefs_vif_df.sort_values("LinearRegression", key=np.abs, ascending=False))
 ```
 
     Resumen de magnitud y dispersión de coeficientes (train completo):
@@ -2176,7 +2073,7 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <td>-0.7736</td>
       <td>-0.1573</td>
       <td>-0.0095</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
       <td>0.1289</td>
       <td>32.0000</td>
       <td>68.0000</td>
@@ -2185,8 +2082,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>HeteroAtoms</th>
       <td>-2.5837</td>
       <td>-0.1441</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>0.2168</td>
       <td>64.0000</td>
       <td>92.0000</td>
@@ -2196,7 +2093,7 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <td>-0.3414</td>
       <td>-0.1320</td>
       <td>-0.0606</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
       <td>0.0431</td>
       <td>4.0000</td>
       <td>72.0000</td>
@@ -2206,7 +2103,7 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <td>0.7481</td>
       <td>0.1245</td>
       <td>0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
       <td>0.1443</td>
       <td>64.0000</td>
       <td>100.0000</td>
@@ -2285,8 +2182,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>MR</th>
       <td>-0.2241</td>
       <td>-0.0686</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>0.1421</td>
       <td>80.0000</td>
       <td>100.0000</td>
@@ -2305,8 +2202,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>HeavyAtoms</th>
       <td>1.3128</td>
       <td>-0.0648</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>0.1462</td>
       <td>52.0000</td>
       <td>88.0000</td>
@@ -2326,7 +2223,7 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <td>-0.2565</td>
       <td>-0.0340</td>
       <td>0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
       <td>0.2189</td>
       <td>96.0000</td>
       <td>100.0000</td>
@@ -2335,8 +2232,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>Rings</th>
       <td>0.1819</td>
       <td>0.0210</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>0.0840</td>
       <td>100.0000</td>
       <td>100.0000</td>
@@ -2345,8 +2242,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>AtomC</th>
       <td>-3.1814</td>
       <td>-0.0018</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>0.0792</td>
       <td>76.0000</td>
       <td>100.0000</td>
@@ -2401,8 +2298,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>Rings</th>
       <td>0.0840</td>
       <td>0.0210</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>100.0000</td>
       <td>100.0000</td>
     </tr>
@@ -2410,8 +2307,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>AtomC</th>
       <td>0.0792</td>
       <td>-0.0018</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>76.0000</td>
       <td>100.0000</td>
     </tr>
@@ -2429,7 +2326,7 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <td>0.1443</td>
       <td>0.1245</td>
       <td>0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
       <td>64.0000</td>
       <td>100.0000</td>
     </tr>
@@ -2437,8 +2334,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>MR</th>
       <td>0.1421</td>
       <td>-0.0686</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>80.0000</td>
       <td>100.0000</td>
     </tr>
@@ -2447,7 +2344,7 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <td>0.2189</td>
       <td>-0.0340</td>
       <td>0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
       <td>96.0000</td>
       <td>100.0000</td>
     </tr>
@@ -2473,8 +2370,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>HeteroAtoms</th>
       <td>0.2168</td>
       <td>-0.1441</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>64.0000</td>
       <td>92.0000</td>
     </tr>
@@ -2491,8 +2388,8 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <th>HeavyAtoms</th>
       <td>0.1462</td>
       <td>-0.0648</td>
-      <td>-0.0000</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
       <td>52.0000</td>
       <td>88.0000</td>
     </tr>
@@ -2501,7 +2398,7 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <td>0.0431</td>
       <td>-0.1320</td>
       <td>-0.0606</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
       <td>4.0000</td>
       <td>72.0000</td>
     </tr>
@@ -2510,7 +2407,7 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
       <td>0.1289</td>
       <td>-0.1573</td>
       <td>-0.0095</td>
-      <td>-0.0000</td>
+      <td>0.0000</td>
       <td>32.0000</td>
       <td>68.0000</td>
     </tr>
@@ -2688,150 +2585,46 @@ display(coefs_vif_df.reindex(coefs_vif_df["LinearRegression"].abs().sort_values(
 
 
 ```python
-idx_mol35 = int(np.where(ids.to_numpy() == "MOL_000035")[0][0])
-y_mol35 = float(y.iloc[idx_mol35])
+fig, axes = plt.subplots(1, 2, figsize=(15.5, 7.6))
 
-casos_oof = [
-    ("original", "LinearRegression"),
-    ("original", "Ridge"),
-    ("original", "ElasticNet"),
-    ("original", "Lasso"),
-    ("vif10", "LinearRegression"),
-    ("vif10", "Ridge"),
-]
+# Panel 1: 'original' sin LinearRegression para no aplastar la escala (AtomC = -3.18)
+df_plot_orig = coefs_orig_df[["Ridge", "ElasticNet", "Lasso"]].sort_values(
+    "Ridge", key=np.abs, ascending=False
+)
+df_plot_orig.plot(
+    kind="barh", ax=axes[0], width=0.78,
+    color=["#2b5c8f", "#2a9d8f", "#e07a5f"],
+)
+axes[0].invert_yaxis()
+axes[0].axvline(0, color="black", linewidth=0.8)
+axes[0].set_title("original (29 vars) — sin LinearRegression por escala")
+axes[0].set_xlabel("Coeficiente estandarizado")
+axes[0].set_ylabel("")
+axes[0].legend(fontsize=8.5)
 
-filas_mol35 = []
-for conj, mod_name in casos_oof:
-    pipe = construir_pipeline(conj, modelo=crear_modelo_optimo(conj, mod_name))
-    pred = cross_val_predict(pipe, X, y, cv=KF_RESIDUOS, n_jobs=-1)
-    residuos = y.to_numpy() - pred
-    filas_mol35.append({
-        "modelo": f"{mod_name} [{conj}]",
-        "y_real_MOL35": y_mol35,
-        "pred_MOL35": float(pred[idx_mol35]),
-        "residuo_MOL35": float(residuos[idx_mol35]),
-        "rango_pred": f"[{pred.min():.2f}, {pred.max():.2f}]",
-        "max_abs_residuo": float(np.max(np.abs(residuos))),
-    })
+# Panel 2: 'vif10' con los 4 modelos (escala comparable)
+df_plot_vif = coefs_vif_df[NOMBRES_M].sort_values(
+    "LinearRegression", key=np.abs, ascending=False
+)
+df_plot_vif.plot(
+    kind="barh", ax=axes[1], width=0.78,
+    color=["#6c757d", "#2b5c8f", "#2a9d8f", "#e07a5f"],
+)
+axes[1].invert_yaxis()
+axes[1].axvline(0, color="black", linewidth=0.8)
+axes[1].set_title("vif10 (15 vars) — los 4 modelos")
+axes[1].set_xlabel("Coeficiente estandarizado")
+axes[1].set_ylabel("")
+axes[1].legend(fontsize=8.5)
 
-print("Comportamiento fuera de muestra (KF_RESIDUOS) — caso MOL_000035 y extremos:")
-display(pd.DataFrame(filas_mol35))
-
-# Gráficos de residuos de los modelos clave de §2.3
-for conj, mod_name, extra in [
-    ("vif10", "Ridge", f"α={mejores_reg['vif10']['Ridge']['alpha']:.3g}"),
-    ("original", "Ridge", f"α={mejores_reg['original']['Ridge']['alpha']:.3g}"),
-    ("original", "Lasso", f"α={mejores_reg['original']['Lasso']['alpha']:.3g}"),
-]:
-    pipe = construir_pipeline(conj, modelo=crear_modelo_optimo(conj, mod_name))
-    graficar_residuos(pipe, f"{mod_name} [{conj}] ({extra})", X, y)
+fig.suptitle("Comparación de coeficientes estandarizados (train completo)", fontsize=12.5)
+plt.tight_layout(rect=[0, 0, 1, 0.96])
+plt.show()
 ```
 
-    Comportamiento fuera de muestra (KF_RESIDUOS) — caso MOL_000035 y extremos:
-    
-
-
-<div>
-<style scoped>
-    .dataframe tbody tr th:only-of-type {
-        vertical-align: middle;
-    }
-
-    .dataframe tbody tr th {
-        vertical-align: top;
-    }
-
-    .dataframe thead th {
-        text-align: right;
-    }
-</style>
-<table border="1" class="dataframe">
-  <thead>
-    <tr style="text-align: right;">
-      <th></th>
-      <th>modelo</th>
-      <th>y_real_MOL35</th>
-      <th>pred_MOL35</th>
-      <th>residuo_MOL35</th>
-      <th>rango_pred</th>
-      <th>max_abs_residuo</th>
-    </tr>
-  </thead>
-  <tbody>
-    <tr>
-      <th>0</th>
-      <td>LinearRegression [original]</td>
-      <td>7.0560</td>
-      <td>-20.0678</td>
-      <td>27.1238</td>
-      <td>[-20.07, 8.22]</td>
-      <td>27.1238</td>
-    </tr>
-    <tr>
-      <th>1</th>
-      <td>Ridge [original]</td>
-      <td>7.0560</td>
-      <td>5.7388</td>
-      <td>1.3172</td>
-      <td>[4.71, 7.85]</td>
-      <td>3.6924</td>
-    </tr>
-    <tr>
-      <th>2</th>
-      <td>ElasticNet [original]</td>
-      <td>7.0560</td>
-      <td>5.8675</td>
-      <td>1.1885</td>
-      <td>[4.92, 7.74]</td>
-      <td>3.6434</td>
-    </tr>
-    <tr>
-      <th>3</th>
-      <td>Lasso [original]</td>
-      <td>7.0560</td>
-      <td>5.7053</td>
-      <td>1.3507</td>
-      <td>[4.82, 7.79]</td>
-      <td>3.6231</td>
-    </tr>
-    <tr>
-      <th>4</th>
-      <td>LinearRegression [vif10]</td>
-      <td>7.0560</td>
-      <td>5.3899</td>
-      <td>1.6662</td>
-      <td>[4.48, 8.04]</td>
-      <td>3.7143</td>
-    </tr>
-    <tr>
-      <th>5</th>
-      <td>Ridge [vif10]</td>
-      <td>7.0560</td>
-      <td>5.9367</td>
-      <td>1.1193</td>
-      <td>[4.83, 7.80]</td>
-      <td>3.6660</td>
-    </tr>
-  </tbody>
-</table>
-</div>
-
-
 
     
-![png](2_3_regularizacion_files/2_3_regularizacion_16_2.png)
-    
-
-
-
-    
-![png](2_3_regularizacion_files/2_3_regularizacion_16_3.png)
-    
-
-
-
-    
-![png](2_3_regularizacion_files/2_3_regularizacion_16_4.png)
+![png](2_3_regularizacion_files/2_3_regularizacion_16_0.png)
     
 
 
@@ -2846,94 +2639,70 @@ Esta comprobación es independiente del análisis principal de selección de var
 from sklearn.decomposition import PCA
 
 umbrales_pca = (0.80, 0.90, 0.95)
-y_arr_pca = y.to_numpy()
-folds_pca = list(CV.split(X, y))
 
 resultados_pca_reg = []
 refs_pca_reg = [
-    evaluar_modelo(
-        "DummyRegressor (media)",
-        construir_pipeline("original", modelo=DummyRegressor(strategy="mean")),
-        X, y,
-    ),
-    evaluar_modelo(
-        f"Ridge [vif10] (alpha={mejores_reg['vif10']['Ridge']['alpha']:.3g})",
-        construir_pipeline("vif10", modelo=crear_modelo_optimo("vif10", "Ridge")),
-        X, y,
-    ),
-    evaluar_modelo(
-        f"Ridge [original] (alpha={mejores_reg['original']['Ridge']['alpha']:.3g})",
-        construir_pipeline("original", modelo=crear_modelo_optimo("original", "Ridge")),
-        X, y,
-    ),
+    res_dummy,
+    res_reg_map[("vif10", "Ridge")],
+    res_reg_map[("original", "Ridge")],
 ]
 
 info_pca_reg = []
 coefs_pca95 = {}
 
 with warnings.catch_warnings():
-    warnings.simplefilter("ignore", category=ConvergenceWarning)
-    for u in umbrales_pca:
-        pct = int(u * 100)
-        splits_u = []
-        for tr, va in folds_pca:
-            prep_u = crear_pipeline(pca=PCA(n_components=u))
-            splits_u.append((
-                prep_u.fit_transform(X.iloc[tr]),
-                y_arr_pca[tr],
-                prep_u.transform(X.iloc[va]),
-                y_arr_pca[va],
-            ))
+    warnings.simplefilter("ignore")
+    with TemporaryDirectory() as cache_dir:
+        for u in umbrales_pca:
+            pct = int(u * 100)
 
-        # Referencia lineal sin regularizar en este umbral (no se exporta a 2_3_pca.csv)
-        refs_pca_reg.append(
-            evaluar_modelo(
-                f"LinearRegression [PCA {pct}%]",
-                crear_pipeline(pca=PCA(n_components=u), modelo=LinearRegression()),
-                X, y,
-            )
-        )
-
-        for nombre_mod in ("Ridge", "ElasticNet", "Lasso"):
-            gs_u = evaluar_grid_rapido(nombre_mod, splits_u)
-            idx_b = gs_u.best_index_
-            best_a = float(gs_u.cv_results_["param_modelo__alpha"][idx_b])
-            best_l1 = (
-                float(gs_u.cv_results_["param_modelo__l1_ratio"][idx_b])
-                if nombre_mod == "ElasticNet" else None
+            # Referencia lineal sin regularizar en este umbral (no se exporta a 2_3_pca.csv)
+            refs_pca_reg.append(
+                evaluar_modelo(
+                    f"LinearRegression [PCA {pct}%]",
+                    crear_pipeline(pca=PCA(n_components=u), modelo=LinearRegression()),
+                    X, y,
+                )
             )
 
-            if nombre_mod == "Ridge":
-                mod = Ridge(alpha=best_a)
-                etq = f"Ridge [PCA {pct}%] (alpha={best_a:.3g})"
-            elif nombre_mod == "ElasticNet":
-                mod = ElasticNet(
-                    alpha=best_a, l1_ratio=best_l1,
-                    max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE,
+            for nombre_mod, modelo_base, param_grid, _ in configs_modelos:
+                pipe_gs = Pipeline(
+                    crear_pipeline(pca=PCA(n_components=u), modelo=modelo_base).steps,
+                    memory=cache_dir,
                 )
-                etq = f"ElasticNet [PCA {pct}%] (alpha={best_a:.3g}, l1={best_l1:g})"
-            else:
-                mod = Lasso(
-                    alpha=best_a,
-                    max_iter=MAX_ITER_COORD, random_state=RANDOM_STATE,
+                gs_u = GridSearchCV(
+                    pipe_gs,
+                    param_grid=param_grid,
+                    cv=CV,
+                    scoring="neg_mean_squared_error",
+                    n_jobs=-1,
+                    refit=True,
                 )
-                etq = f"Lasso [PCA {pct}%] (alpha={best_a:.3g})"
+                gs_u.fit(X, y)
 
-            pipe_u = crear_pipeline(pca=PCA(n_components=u), modelo=mod)
-            res_u = evaluar_modelo(etq, pipe_u, X, y)
-            resultados_pca_reg.append(res_u)
+                best_a = gs_u.best_params_["modelo__alpha"]
+                best_l1 = gs_u.best_params_.get("modelo__l1_ratio")
+                if nombre_mod == "ElasticNet":
+                    etq = f"ElasticNet [PCA {pct}%] (alpha={best_a:.3g}, l1={best_l1:g})"
+                else:
+                    etq = f"{nombre_mod} [PCA {pct}%] (alpha={best_a:.3g})"
 
-            pipe_u.fit(X, y)
-            est_u = pipe_u.named_steps["modelo"]
-            info_pca_reg.append({
-                "modelo": etq,
-                "k_train": int(pipe_u.named_steps["pca"].n_components_),
-                "n_activas": int(np.sum(est_u.coef_ != 0.0)),
-                "n_ceros": int(np.sum(est_u.coef_ == 0.0)),
-                "mse_val": res_u["mse_val"],
-            })
-            if pct == 95:
-                coefs_pca95[nombre_mod] = est_u.coef_
+                # Pipeline sin ruta temporal de memory para evaluar de forma limpia
+                pipe_eval = Pipeline(gs_u.best_estimator_.steps)
+                res_u = evaluar_modelo(etq, pipe_eval, X, y)
+                resultados_pca_reg.append(res_u)
+
+                est_u = gs_u.best_estimator_.named_steps["modelo"]
+                w_u = np.where(est_u.coef_ == 0.0, 0.0, est_u.coef_)
+                info_pca_reg.append({
+                    "modelo": etq,
+                    "k_train": gs_u.best_estimator_.named_steps["pca"].n_components_,
+                    "n_activas": np.sum(w_u != 0.0),
+                    "n_ceros": np.sum(w_u == 0.0),
+                    "mse_val": res_u["mse_val"],
+                })
+                if pct == 95:
+                    coefs_pca95[nombre_mod] = w_u
 
 ruta_pca_reg = guardar_resultados(resultados_pca_reg, "2_3_pca.csv")
 print(f"Resultados PCA regularizados guardados en: {ruta_pca_reg}\n")
@@ -3384,70 +3153,70 @@ display(pd.DataFrame(coefs_pca95, index=[f"PC{i+1}" for i in range(n_pc95)]))
     <tr style="text-align: right;">
       <th></th>
       <th>Ridge</th>
-      <th>ElasticNet</th>
       <th>Lasso</th>
+      <th>ElasticNet</th>
     </tr>
   </thead>
   <tbody>
     <tr>
       <th>PC1</th>
       <td>0.0619</td>
-      <td>0.0613</td>
       <td>0.0590</td>
+      <td>0.0613</td>
     </tr>
     <tr>
       <th>PC2</th>
       <td>0.0360</td>
-      <td>0.0334</td>
       <td>0.0259</td>
+      <td>0.0334</td>
     </tr>
     <tr>
       <th>PC3</th>
       <td>0.0932</td>
-      <td>0.0919</td>
       <td>0.0843</td>
+      <td>0.0919</td>
     </tr>
     <tr>
       <th>PC4</th>
       <td>0.0923</td>
-      <td>0.0904</td>
       <td>0.0798</td>
+      <td>0.0904</td>
     </tr>
     <tr>
       <th>PC5</th>
       <td>-0.0203</td>
+      <td>0.0000</td>
       <td>-0.0127</td>
-      <td>-0.0000</td>
     </tr>
     <tr>
       <th>PC6</th>
       <td>0.0364</td>
-      <td>0.0282</td>
       <td>0.0016</td>
+      <td>0.0282</td>
     </tr>
     <tr>
       <th>PC7</th>
       <td>0.0405</td>
-      <td>0.0322</td>
       <td>0.0045</td>
+      <td>0.0322</td>
     </tr>
     <tr>
       <th>PC8</th>
       <td>0.0590</td>
-      <td>0.0512</td>
       <td>0.0201</td>
+      <td>0.0512</td>
     </tr>
     <tr>
       <th>PC9</th>
       <td>0.2183</td>
-      <td>0.2304</td>
       <td>0.2241</td>
+      <td>0.2304</td>
     </tr>
     <tr>
       <th>PC10</th>
       <td>-0.0517</td>
+      <td>0.0000</td>
       <td>-0.0353</td>
-      <td>-0.0000</td>
     </tr>
   </tbody>
 </table>

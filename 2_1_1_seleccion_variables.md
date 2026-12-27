@@ -1,8 +1,6 @@
-# Selección y análisis de variables
+# Selección y análisis de variables (apoyo a las secciones 1 y 2.1)
 
-Análisis de las 29 variables obtenidas tras `DataCleaner` (provenientes de las 32 originales después del preprocesamiento previo).
-
-El objetivo es definir y evaluar subconjuntos de variables sin usar `pIC50` como criterio de selección, para evitar fuga de datos.
+Análisis de las 29 variables obtenidas tras `DataCleaner` (a partir de las 32 originales) para definir y evaluar subconjuntos de descriptores sin usar `pIC50` como criterio de selección y evitar fuga de datos.
 
 **Estructura del cuaderno:**
 1. Auditoría inicial y dispersión de los descriptores (solo `X`).
@@ -26,13 +24,12 @@ pd.options.display.float_format = "{:.4f}".format
 train_df = pd.read_csv("train.csv")
 features = [c for c in train_df.columns if c not in ["molecule_id", "pIC50"]]
 X_raw = train_df[features].copy()
-y = train_df["pIC50"].values.astype(float)
-
-df_clean = DataCleaner().fit_transform(X_raw)
+y = train_df["pIC50"].to_numpy()
 
 pipe_prep = crear_pipeline()
 X_std = pipe_prep.fit_transform(X_raw)
-cols = [str(c) for c in pipe_prep.named_steps["limpieza"].get_feature_names_out()]
+df_clean = pipe_prep.named_steps["limpieza"].transform(X_raw)
+cols = list(df_clean.columns)
 df_std = pd.DataFrame(X_std, columns=cols)
 
 print(f"Filas: {len(y)} | Variables tras DataCleaner: {len(cols)}")
@@ -49,22 +46,17 @@ Una alta frecuencia de ceros no implica necesariamente ruido: en descriptores mo
 
 
 ```python
-filas_disp = []
-for col in cols:
-    s = df_clean[col].dropna()
-    filas_disp.append({
-        "variable": col,
-        "n_validos": int(s.shape[0]),
-        "n_nulos": int(df_clean[col].isna().sum()),
-        "%_ceros": (s == 0).mean() * 100.0,
-        "n_unicos": int(s.nunique()),
-        "min": float(s.min()),
-        "mediana": float(s.median()),
-        "max": float(s.max()),
-        "std": float(s.std()),
-    })
+disp_df = pd.DataFrame({
+    "n_validos": df_clean.count(),
+    "n_nulos": df_clean.isna().sum(),
+    "%_ceros": (df_clean == 0).sum() / df_clean.count() * 100,
+    "n_unicos": df_clean.nunique(),
+    "min": df_clean.min(),
+    "mediana": df_clean.median(),
+    "max": df_clean.max(),
+    "std": df_clean.std(),
+}).sort_values("%_ceros", ascending=False).rename_axis("variable").reset_index()
 
-disp_df = pd.DataFrame(filas_disp).sort_values("%_ceros", ascending=False).reset_index(drop=True)
 display(disp_df)
 
 constantes = disp_df.loc[disp_df["n_unicos"] <= 1, "variable"].tolist()
@@ -76,7 +68,7 @@ if not disp_ceros.empty:
     ax.barh(disp_ceros["variable"], disp_ceros["%_ceros"], color="#457b9d")
     ax.set_xlabel("Porcentaje de moléculas con valor cero (%)")
     ax.set_ylabel("Descriptor molecular")
-    ax.set_title("Frecuencia de ceros en descriptores dispersos (sin nulos)")
+    ax.set_title("Frecuencia de ceros en descriptores dispersos (sobre valores válidos)")
     ax.set_xlim(0, 100)
     for idx, (_, fila) in enumerate(disp_ceros.iterrows()):
         ax.text(fila["%_ceros"] + 1.0, idx, f"{fila['%_ceros']:.1f}%", va="center", fontsize=8.5)
@@ -477,31 +469,28 @@ if not disp_ceros.empty:
     
 
 
-## 2. Multicolinealidad y reducción iterativa de variables 
+## 2. Multicolinealidad y reducción iterativa de variables
 
-El **Factor de Inflación de la Varianza (VIF)** mide qué tan bien se puede predecir cada descriptor a partir del resto. Valores `> 10` indican multicolinealidad fuerte e `∞` indica dependencia lineal exacta. 
+El **Factor de Inflación de la Varianza (VIF)** mide qué tan bien se puede predecir cada descriptor a partir del resto. Valores `> 10` indican multicolinealidad fuerte e `∞` indica dependencia lineal exacta.
 
 Las identidades exactas (`DataCleaner.SUMAS_EXACTAS`) y la comparación `MW` vs `ExactMW` se comprueban sobre `df_clean` (solo filas sin nulos). En `df_std`, la imputación con `KNNImputer` puede alterar levemente la suma en las filas que tuvieron valores ausentes, convirtiendo un VIF infinito en un valor muy alto pero finito.
 
+Este diagnóstico usa `df_std` ajustado sobre todo `train` (sin `pIC50`) para elegir los subconjuntos de variables de forma exploratoria; en la sección 4, el preprocesamiento sí se ajusta dentro de cada partición.
+
 
 ```python
-from sklearn.linear_model import LinearRegression
+from sklearn.linear_model import LinearRegression  
 
 def calcular_vif(df):
     filas = []
     vals = df.values
-    nombres = [str(c) for c in df.columns]
-    for i, col in enumerate(nombres):
+    for i, col in enumerate(df.columns):
         otras = np.delete(vals, i, axis=1)
         objetivo = vals[:, i]
         r2 = LinearRegression().fit(otras, objetivo).score(otras, objetivo)
         vif = np.inf if r2 >= 1.0 - 1e-12 else 1.0 / (1.0 - r2)
         filas.append({"variable": col, "r2_con_otras": r2, "vif": vif})
     return pd.DataFrame(filas).sort_values("vif", ascending=False).reset_index(drop=True)
-
-def numero_condicion(df):
-    sv = np.linalg.svd(df.values, compute_uv=False)
-    return float(sv[-1]), (float(sv[0] / sv[-1]) if sv[-1] > 0 else np.inf)
 
 print("Identidades algebraicas exactas tras DataCleaner (filas no nulas):")
 for total, a, b in DataCleaner.SUMAS_EXACTAS:
@@ -516,7 +505,8 @@ print(
 )
 
 vif_29 = calcular_vif(df_std)
-sv_min_29, cond_29 = numero_condicion(df_std)
+sv_min_29 = np.linalg.svd(df_std.values, compute_uv=False).min()
+cond_29 = np.linalg.cond(df_std.values)
 print(f"\n{len(cols)} variables -> valor singular mín: {sv_min_29:.6f} | número de condición: {cond_29:.2e}")
 display(vif_29)
 ```
@@ -527,7 +517,7 @@ display(vif_29)
       Rings = AromaticRings + AliphaticRings | n=390, error máx = 0.000000
       MW vs ExactMW | n=371, r=0.999995, dif media=0.4355 Da
     
-    29 variables -> valor singular mín: 0.000000 | número de condición: 3.99e+15
+    29 variables -> valor singular mín: 0.000000 | número de condición: 1.73e+16
     
 
 
@@ -736,25 +726,23 @@ display(vif_29)
 
 
 ```python
-# En cada suma exacta se elimina el total para conservar los componentes, y ExactMW frente a MW
+# En cada suma exacta se elimina el total; entre MW y ExactMW se elimina ExactMW (19 nulos vs 0 en MW)
 REDUNDANTES_EXACTAS = ["Rings", "NOCount", "HeavyAtoms", "ExactMW"]
 
-cur = df_std.copy()
+df_25 = df_std.copy()
 historial_4 = []
 for col in REDUNDANTES_EXACTAS:
-    cur = cur.drop(columns=[col])
-    vt = calcular_vif(cur)
-    _, cond = numero_condicion(cur)
+    df_25 = df_25.drop(columns=[col])
+    vif_25 = calcular_vif(df_25)
     historial_4.append({
         "eliminada": col,
-        "n_vars": cur.shape[1],
-        "cond": cond,
-        "max_vif": vt.loc[0, "vif"],
-        "var_max_vif": vt.loc[0, "variable"],
+        "n_vars": df_25.shape[1],
+        "cond": np.linalg.cond(df_25.values),
+        "max_vif": vif_25.loc[0, "vif"],
+        "var_max_vif": vif_25.loc[0, "variable"],
     })
 
-df_25 = cur.copy()
-cols_25 = [str(c) for c in df_25.columns]
+cols_25 = list(df_25.columns)
 display(pd.DataFrame(historial_4))
 
 corr_25 = df_25.corr()
@@ -962,19 +950,17 @@ plt.show()
 ```python
 df_vif10 = df_25.copy()
 eliminadas_vif = []
-while True:
-    vt = calcular_vif(df_vif10)
-    if vt.loc[0, "vif"] <= 10.0:
-        break
-    peor = str(vt.loc[0, "variable"])
-    eliminadas_vif.append({"eliminada": peor, "vif_al_eliminar": float(vt.loc[0, "vif"])})
-    df_vif10 = df_vif10.drop(columns=[peor])
+vif_vif10 = vif_25
 
-cols_vif10 = [str(c) for c in df_vif10.columns]
-vif_25 = calcular_vif(df_25)
-vif_vif10 = calcular_vif(df_vif10)
-_, cond_25 = numero_condicion(df_25)
-_, cond_vif10 = numero_condicion(df_vif10)
+while vif_vif10.loc[0, "vif"] > 10.0:
+    peor = vif_vif10.loc[0, "variable"]
+    eliminadas_vif.append({"eliminada": peor, "vif_al_eliminar": vif_vif10.loc[0, "vif"]})
+    df_vif10 = df_vif10.drop(columns=[peor])
+    vif_vif10 = calcular_vif(df_vif10)
+
+cols_vif10 = list(df_vif10.columns)
+cond_25 = np.linalg.cond(df_25.values)
+cond_vif10 = np.linalg.cond(df_vif10.values)
 
 print(f"Eliminadas iterativamente para lograr VIF <= 10 ({len(eliminadas_vif)}):")
 display(pd.DataFrame(eliminadas_vif))
@@ -1089,7 +1075,7 @@ plt.show()
 </div>
 
 
-    Número de condición -> 29 vars: 3.99e+15 | 25 vars: 95.30 | 15 vars: 6.57
+    Número de condición -> 29 vars: 1.73e+16 | 25 vars: 95.30 | 15 vars: 6.57
     Variables finales (15): ['FractionCSP3', 'HBD', 'TPSA', 'AtomS', 'HBA', 'AliphaticRings', 'AtomF', 'SaturatedRings', 'LogP', 'AromaticHeterocycles', 'BalabanJ', 'AtomO', 'AromaticRings', 'AtomCl', 'RotatableBonds']
     
 
@@ -1101,35 +1087,36 @@ plt.show()
 
 ## 3. Diagnóstico interpretativo con OLS (sin filtrar variables)
 
-Ajustamos **Mínimos Cuadrados Ordinarios (OLS)** —equivalente a `LinearRegression`— sobre `df_25` y `df_vif10` para comparar cómo cambian los coeficientes estandarizados, sus errores estándar (`std_err`) y el `R²` ajustado al reducir la multicolinealidad.
+Ajustamos **Mínimos Cuadrados Ordinarios (OLS)** con `LinearRegression` sobre `df_25` y `df_vif10` para comparar cómo cambian los coeficientes estandarizados, sus errores estándar (`std_err`) y el `R²` ajustado al reducir la multicolinealidad.
 
-Los valores `p_val` se muestran únicamente con fines descriptivos e interpretativos: **no se utilizan para seleccionar ni descartar variables**, evitando fuga de datos respecto a `pIC50`. Al trabajar sobre descriptores estandarizados, cada `coef` estima el cambio en `pIC50` por cada desviación estándar adicional de la variable manteniendo las demás fijas.
+Los valores `p_val` se muestran únicamente con fines descriptivos e interpretativos: **no se utilizan para seleccionar ni descartar variables**, evitando fuga de datos respecto a `pIC50`. Al trabajar sobre descriptores estandarizados, cada `coef` estima el cambio en `pIC50` por cada desviación estándar adicional de la variable manteniendo las demás fijas. Debe tenerse en cuenta que `std_err` y `p_val` son orientativos, ya que asumen los supuestos clásicos de OLS y tratan los valores imputados en `df_std` como si fuesen observados exactamente.
 
 
 ```python
-from scipy import stats
+from scipy import stats  # opcional: mover a la celda inicial
 
 def resumen_ols(df_X, y_vec):
     n, p = df_X.shape
-    Xd = np.column_stack([np.ones(n), df_X.values])
-    beta = np.linalg.lstsq(Xd, y_vec, rcond=None)[0]
-    resid = y_vec - Xd @ beta
+    modelo = LinearRegression().fit(df_X, y_vec)
+    resid = y_vec - modelo.predict(df_X)
     dof = n - p - 1
-    s2 = float((resid @ resid) / dof)
-    cov = s2 * np.linalg.inv(Xd.T @ Xd)
-    se = np.sqrt(np.diag(cov))
-    t_vals = beta / se
-    p_vals = 2.0 * stats.t.sf(np.abs(t_vals), dof)
-    r2 = float(1.0 - (resid @ resid) / np.sum((y_vec - y_vec.mean()) ** 2))
-    r2_adj = float(1.0 - (1.0 - r2) * (n - 1) / dof)
+    s2 = (resid @ resid) / dof
+
+    Xd = np.column_stack([np.ones(n), df_X.values])
+    se = np.sqrt(np.diag(s2 * np.linalg.inv(Xd.T @ Xd)))
+    coefs = np.r_[modelo.intercept_, modelo.coef_]
+    t_vals = coefs / se
+    p_vals = 2 * stats.t.sf(np.abs(t_vals), dof)
+
+    r2 = modelo.score(df_X, y_vec)
+    r2_adj = 1 - (1 - r2) * (n - 1) / dof
     tabla = pd.DataFrame({
-        "variable": ["(intercept)"] + [str(c) for c in df_X.columns],
-        "coef": beta,
+        "variable": ["(intercept)"] + list(df_X.columns),
+        "coef": coefs,
         "std_err": se,
-        "t": t_vals,
         "p_val": p_vals,
     })
-    return tabla, r2, r2_adj, float(np.sqrt(s2))
+    return tabla, r2, r2_adj, np.sqrt(s2)
 
 ols_sin_ex, r2_sin_ex, r2adj_sin_ex, rse_sin_ex = resumen_ols(df_25, y)
 ols_vif10, r2_vif10, r2adj_vif10, rse_vif10 = resumen_ols(df_vif10, y)
@@ -1153,11 +1140,7 @@ comp_ols = (
     .sort_values("p_val_vif10", na_position="last")
     .reset_index(drop=True)
 )
-display(comp_ols[[
-    "variable",
-    "coef_sin_exactas", "std_err_sin_exactas", "p_val_sin_exactas",
-    "coef_vif10", "std_err_vif10", "p_val_vif10",
-]])
+display(comp_ols)
 
 ols_plot = comp_ols[(comp_ols["variable"] != "(intercept)") & (comp_ols["coef_vif10"].notna())].copy()
 ols_plot = ols_plot.sort_values("coef_vif10", key=abs, ascending=True).reset_index(drop=True)
@@ -1491,7 +1474,7 @@ plt.show()
 
 ## 4. Validación cruzada: `DummyRegressor` vs `LinearRegression`
 
-Evaluamos las configuraciones ajustando el preprocesamiento (`DataCleaner → StandardScaler → KNNImputer → StandardScaler`) **estrictamente dentro de cada fold de entrenamiento** de `CV` (`RepeatedKFold 5×5` definida en `evaluation.py`).
+Evaluamos las configuraciones ajustando el preprocesamiento (`DataCleaner → ImputadorEscalado → StandardScaler`) **estrictamente dentro de cada fold de entrenamiento** de `CV` (`RepeatedKFold 5×5` definida en `evaluation.py`).
 
 - **Línea base:** `DummyRegressor(strategy="mean")`, que predice siempre la media de `pIC50` de entrenamiento de cada fold.
 - **Modelo lineal:** `LinearRegression()` sin regularización sobre las variables completas tras `DataCleaner` (`cols`), sin redundancias exactas (`cols_25`) y con el corte `VIF ≤ 10` (`cols_vif10`).
@@ -1501,30 +1484,17 @@ Evaluamos las configuraciones ajustando el preprocesamiento (`DataCleaner → St
   - **MAE:** error absoluto medio, menos sensible a extremos.
   - **R²:** proporción de varianza explicada respecto a predecir la media.
 
-Esta evaluación sirve para comprobar si la decision tomada ve mejoria al momento de predecir en un modelo lineal simple; los modelos regularizados y `KNN` se evalúan por separado en sus respectivos cuadernos.
+Esta evaluación comprueba si la decisión tomada mejora la capacidad predictiva en un modelo lineal simple; los modelos regularizados y `KNN` se evalúan por separado en sus respectivos cuadernos.
 
 
 ```python
+from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyRegressor
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.pipeline import Pipeline
 
-from evaluation import CV
-
-def evaluar_metricas(y_true, y_pred):
-    mse = mean_squared_error(y_true, y_pred)
-    return {
-        "MSE": float(mse),
-        "RMSE": float(np.sqrt(mse)),
-        "MAE": float(mean_absolute_error(y_true, y_pred)),
-        "R2": float(r2_score(y_true, y_pred)),
-    }
+from evaluation import CV, evaluar_modelo
 
 col_to_idx = {c: i for i, c in enumerate(cols)}
-
-folds_prep = []
-for tr, va in CV.split(X_raw, y):
-    p = crear_pipeline()
-    folds_prep.append((p.fit_transform(X_raw.iloc[tr]), p.transform(X_raw.iloc[va]), y[tr], y[va]))
 
 nombre_lr_todas = f"LR - {len(cols)} (post-DataCleaner)"
 configuraciones = [
@@ -1536,54 +1506,47 @@ configuraciones = [
 
 filas_cv = []
 for nombre, lista_vars in configuraciones:
-    res_tr = {"MSE": [], "RMSE": [], "MAE": [], "R2": []}
-    res_va = {"MSE": [], "RMSE": [], "MAE": [], "R2": []}
+    if lista_vars is None:
+        pipe = crear_pipeline(modelo=DummyRegressor(strategy="mean"))
+        n_vars = 0
+    else:
+        idxs = [col_to_idx[c] for c in lista_vars]
+        selector = ColumnTransformer([("sel", "passthrough", idxs)])
+        pipe = Pipeline([
+            ("prep", crear_pipeline()),
+            ("sel", selector),
+            ("modelo", LinearRegression()),
+        ])
+        n_vars = len(lista_vars)
 
-    for Xtr, Xva, ytr, yva in folds_prep:
-        if lista_vars is None:
-            modelo = DummyRegressor(strategy="mean").fit(Xtr, ytr)
-            pred_tr = modelo.predict(Xtr)
-            pred_va = modelo.predict(Xva)
-        else:
-            idxs = [col_to_idx[c] for c in lista_vars]
-            Xt, Xv = Xtr[:, idxs], Xva[:, idxs]
-            modelo = LinearRegression().fit(Xt, ytr)
-            pred_tr = modelo.predict(Xt)
-            pred_va = modelo.predict(Xv)
-
-        m_tr = evaluar_metricas(ytr, pred_tr)
-        m_va = evaluar_metricas(yva, pred_va)
-        for k in res_tr:
-            res_tr[k].append(m_tr[k])
-            res_va[k].append(m_va[k])
-
+    res = evaluar_modelo(nombre, pipe, X_raw, y, cv=CV)
     filas_cv.append({
         "configuracion": nombre,
-        "n_vars": 0 if lista_vars is None else len(lista_vars),
-        "tr_MSE": np.mean(res_tr["MSE"]),
-        "va_MSE": np.mean(res_va["MSE"]),
-        "va_MSE_std": np.std(res_va["MSE"]),
-        "tr_RMSE": np.mean(res_tr["RMSE"]),
-        "va_RMSE": np.mean(res_va["RMSE"]),
-        "tr_MAE": np.mean(res_tr["MAE"]),
-        "va_MAE": np.mean(res_va["MAE"]),
-        "tr_R2": np.mean(res_tr["R2"]),
-        "va_R2": np.mean(res_va["R2"]),
-        "gap_MSE (va-tr)": np.mean(res_va["MSE"]) - np.mean(res_tr["MSE"]),
+        "n_vars": n_vars,
+        "mse_train": res["mse_train"],
+        "mse_val": res["mse_val"],
+        "mse_val_std": res["mse_val_std"],
+        "rmse_train": res["rmse_train"],
+        "rmse_val": res["rmse_val"],
+        "mae_train": res["mae_train"],
+        "mae_val": res["mae_val"],
+        "r2_train": res["r2_train"],
+        "r2_val": res["r2_val"],
+        "gap_MSE (va-tr)": res["mse_val"] - res["mse_train"],
     })
 
 comp_df = pd.DataFrame(filas_cv)
-print(f"Validación cruzada ({len(folds_prep)} folds) — entrenamiento vs. validación:")
+print("Validación cruzada (25 folds) — entrenamiento vs. validación:")
 display(comp_df)
 
 fig, axes = plt.subplots(1, 2, figsize=(13.5, 5.2), gridspec_kw={"width_ratios": [1.1, 1.2]})
 ancho = 0.36
 
 x_all = np.arange(len(comp_df))
-axes[0].bar(x_all - ancho / 2, comp_df["tr_MSE"], width=ancho, color="#a8dadc", label="Entrenamiento")
-axes[0].bar(x_all + ancho / 2, comp_df["va_MSE"], width=ancho, color="#2b5c8f", label="Validación")
+axes[0].bar(x_all - ancho / 2, comp_df["mse_train"], width=ancho, color="#a8dadc", label="Entrenamiento")
+axes[0].bar(x_all + ancho / 2, comp_df["mse_val"], width=ancho, color="#2b5c8f", label="Validación")
 
-max_all = max(comp_df["tr_MSE"].max(), comp_df["va_MSE"].max())
+max_all = max(comp_df["mse_train"].max(), comp_df["mse_val"].max())
 axes[0].set_ylim(0, max_all * 1.25)
 axes[0].set_xticks(x_all)
 axes[0].set_xticklabels(comp_df["configuracion"], rotation=18, ha="right", fontsize=8.5)
@@ -1593,15 +1556,15 @@ axes[0].set_title("Escala completa (todas las configuraciones)")
 axes[0].legend()
 
 for i, fila in comp_df.iterrows():
-    axes[0].text(i - ancho / 2, fila["tr_MSE"] + max_all * 0.02, f"{fila['tr_MSE']:.3f}", ha="center", va="bottom", fontsize=7.5)
-    axes[0].text(i + ancho / 2, fila["va_MSE"] + max_all * 0.02, f"{fila['va_MSE']:.3f}\n(±{fila['va_MSE_std']:.2f})", ha="center", va="bottom", fontsize=7.2)
+    axes[0].text(i - ancho / 2, fila["mse_train"] + max_all * 0.02, f"{fila['mse_train']:.3f}", ha="center", va="bottom", fontsize=7.5)
+    axes[0].text(i + ancho / 2, fila["mse_val"] + max_all * 0.02, f"{fila['mse_val']:.3f}\n(±{fila['mse_val_std']:.2f})", ha="center", va="bottom", fontsize=7.2)
 
 zoom_df = comp_df[comp_df["configuracion"] != nombre_lr_todas].reset_index(drop=True)
 x_zoom = np.arange(len(zoom_df))
-axes[1].bar(x_zoom - ancho / 2, zoom_df["tr_MSE"], width=ancho, color="#a8dadc", label="Entrenamiento")
-axes[1].bar(x_zoom + ancho / 2, zoom_df["va_MSE"], width=ancho, color="#2b5c8f", label="Validación")
+axes[1].bar(x_zoom - ancho / 2, zoom_df["mse_train"], width=ancho, color="#a8dadc", label="Entrenamiento")
+axes[1].bar(x_zoom + ancho / 2, zoom_df["mse_val"], width=ancho, color="#2b5c8f", label="Validación")
 
-vals_zoom = np.concatenate([zoom_df["tr_MSE"].values, zoom_df["va_MSE"].values])
+vals_zoom = np.concatenate([zoom_df["mse_train"].values, zoom_df["mse_val"].values])
 y_lo = max(0.0, vals_zoom.min() * 0.90)
 y_hi = vals_zoom.max() * 1.15
 axes[1].set_ylim(y_lo, y_hi)
@@ -1613,8 +1576,8 @@ axes[1].set_title("Zoom: Dummy vs. subconjuntos reducidos")
 axes[1].legend()
 
 for i, fila in zoom_df.iterrows():
-    axes[1].text(i - ancho / 2, fila["tr_MSE"] + (y_hi - y_lo) * 0.015, f"{fila['tr_MSE']:.3f}", ha="center", va="bottom", fontsize=8)
-    axes[1].text(i + ancho / 2, fila["va_MSE"] + (y_hi - y_lo) * 0.015, f"{fila['va_MSE']:.3f}\n(±{fila['va_MSE_std']:.2f})", ha="center", va="bottom", fontsize=7.5)
+    axes[1].text(i - ancho / 2, fila["mse_train"] + (y_hi - y_lo) * 0.015, f"{fila['mse_train']:.3f}", ha="center", va="bottom", fontsize=8)
+    axes[1].text(i + ancho / 2, fila["mse_val"] + (y_hi - y_lo) * 0.015, f"{fila['mse_val']:.3f}\n(±{fila['mse_val_std']:.2f})", ha="center", va="bottom", fontsize=7.5)
 
 plt.tight_layout()
 plt.show()
@@ -1644,15 +1607,15 @@ plt.show()
       <th></th>
       <th>configuracion</th>
       <th>n_vars</th>
-      <th>tr_MSE</th>
-      <th>va_MSE</th>
-      <th>va_MSE_std</th>
-      <th>tr_RMSE</th>
-      <th>va_RMSE</th>
-      <th>tr_MAE</th>
-      <th>va_MAE</th>
-      <th>tr_R2</th>
-      <th>va_R2</th>
+      <th>mse_train</th>
+      <th>mse_val</th>
+      <th>mse_val_std</th>
+      <th>rmse_train</th>
+      <th>rmse_val</th>
+      <th>mae_train</th>
+      <th>mae_val</th>
+      <th>r2_train</th>
+      <th>r2_val</th>
       <th>gap_MSE (va-tr)</th>
     </tr>
   </thead>
@@ -1737,10 +1700,8 @@ La clave `"original"` conserva el orden exacto de salida de `crear_pipeline()`, 
 
 ```python
 import json
-from pathlib import Path
 
-assert set(cols_vif10).issubset(set(cols_25)) and set(cols_25).issubset(set(cols))
-assert all(isinstance(c, str) for c in cols + cols_25 + cols_vif10)
+from evaluation import CARPETA_RESULTADOS
 
 salida = {
     "original": cols,
@@ -1748,9 +1709,9 @@ salida = {
     "vif10": cols_vif10,
 }
 
+CARPETA_RESULTADOS.mkdir(exist_ok=True)
+ruta_json = CARPETA_RESULTADOS / "subconjuntos_variables.json"
 texto_json = json.dumps(salida, ensure_ascii=False, indent=2)
-ruta_json = Path("resultados/subconjuntos_variables.json")
-ruta_json.parent.mkdir(exist_ok=True)
 ruta_json.write_text(texto_json, encoding="utf-8")
 
 print(f"Guardado en: {ruta_json}\n")

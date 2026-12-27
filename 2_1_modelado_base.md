@@ -1,3 +1,8 @@
+# Modelado base y validación cruzada (Sección 2.1)
+
+Definición de la estrategia de validación cruzada común (`RepeatedKFold` 5×5 desde `evaluation.py`), evaluación de los modelos de referencia (`DummyRegressor` y `LinearRegression` base) y análisis inicial de residuos.
+
+
 ```python
 import pandas as pd
 from sklearn.dummy import DummyRegressor
@@ -18,7 +23,6 @@ test_df = pd.read_csv("test.csv")
 features = [c for c in train_df.columns if c not in ["molecule_id", "pIC50"]]
 X = train_df[features].copy()
 y = train_df["pIC50"].copy()
-X_test = test_df[features].copy()
 
 primer_train, primer_val = next(CV.split(X, y))
 tabla_particiones = pd.DataFrame([{
@@ -28,7 +32,7 @@ tabla_particiones = pd.DataFrame([{
     "%_train": round(len(primer_train) / len(X) * 100, 1),
     "n_val_por_fold": len(primer_val),
     "%_val": round(len(primer_val) / len(X) * 100, 1),
-    "n_test_sin_etiqueta": len(X_test),
+    "n_test_sin_etiqueta": len(test_df),
 }])
 display(tabla_particiones)
 ```
@@ -76,6 +80,10 @@ display(tabla_particiones)
 </table>
 </div>
 
+
+## Modelos de referencia
+
+Evaluamos la media (`DummyRegressor`) y una regresión lineal sin regularización sobre las 29 variables tras `DataCleaner`. Los resultados se guardan en `resultados/2_1_base.csv` como referencia para el resto de notebooks.
 
 
 ```python
@@ -160,6 +168,10 @@ display(tabla_iteraciones(resultados_base))
 </div>
 
 
+## Residuos de la referencia (`LinearRegression` base)
+
+Gráficos de predicciones frente a valores reales y de residuos con `KFold(5)` (`graficar_residuos` en `evaluation.py`).
+
 
 ```python
 pipe_ref = crear_pipeline(modelo=LinearRegression())
@@ -168,6 +180,6 @@ graficar_residuos(pipe_ref, "LinearRegression (base)", X, y)
 
 
     
-![png](2_1_modelado_base_files/2_1_modelado_base_2_0.png)
+![png](2_1_modelado_base_files/2_1_modelado_base_5_0.png)
     
 
