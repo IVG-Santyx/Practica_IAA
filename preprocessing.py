@@ -1,10 +1,5 @@
-"""Preprocesamiento de los descriptores moleculares (apartado 1).
+# pipeline de preprocesamiento definitivo.
 
-DataCleaner corrige y completa descriptores a partir de las relaciones entre ellos.
-ImputadorEscalado imputa valores ausentes calculando distancias en escala estandarizada
-y devuelve los datos en su escala original.
-crear_pipeline construye el pipeline de preprocesamiento definitivo.
-"""
 import numpy as np
 from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.impute import KNNImputer
@@ -13,22 +8,7 @@ from sklearn.preprocessing import StandardScaler
 
 
 class DataCleaner(BaseEstimator, TransformerMixin):
-    """Corrige y completa descriptores usando relaciones entre ellos.
-
-    Reglas por fila (no dependen de los datos de entrenamiento):
-      1. Si falta un valor de una suma exacta (total = a + b), se calcula con los otros dos.
-      2. Si falta MW y existe HeavyAtomMolWt, MW = HeavyAtomMolWt * 100.
-      3. Se marcan como NaN los valores incoherentes con su descriptor "copia"
-         (LogP frente a SlogP_VSA8, TPSA frente a PEOE_VSA4) y los RotatableBonds >= HeavyAtoms.
-
-    Regla ajustada en fit (solo con los datos de entrenamiento):
-      4. Los NaN restantes de LogP, TPSA y MW se estiman con la recta de regresión
-         de SlogP_VSA8, PEOE_VSA4 y ExactMW respectivamente.
-
-    Por defecto elimina al final los descriptores duplicados (COLUMNAS_DUPLICADAS).
-    Requiere un DataFrame de pandas como entrada.
-    """
-
+    
     SUMAS_EXACTAS = [
         ("HeavyAtoms", "AtomC", "HeteroAtoms"),
         ("NOCount", "AtomN", "AtomO"),
